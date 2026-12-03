@@ -1,0 +1,17 @@
+# FROZEN before final runs. Owner: M4 (all review). >= 36 cases. Bump `version` on any change.
+version: 1
+cases:
+  - id: MD-01
+    category: missing_details
+    covers: [req1]
+    customer: C-1001
+    turns: ["I want to book a technician for my washer."]
+    expect:
+      intent: book_visit
+      missing_slots: [date]
+      no_tool_calls: true
+      end_state: {visits_added: 0}
+  # TODO[M4]: add the remaining cases per plan.md section 5:
+  #   missing_details x5, multi_ask x4, out_of_scope x4, multi_step x6 (with end_state),
+  #   business_rule x5, failure_injection x4, returning_customer x8 (3 sessions, dates 2026-12-01/05/12)
+  #   Each: id, category, covers, customer, session (optional), today (optional), turns, expect{intent,slots,tool_calls,end_state,reply_must/ must_not}

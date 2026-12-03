@@ -1,0 +1,128 @@
+"""Unified LLM client: local PyTorch/transformers inference, caching and telemetry.
+
+Owner: M4 (loader, cache, logging hooks). M2 consumes it for generation settings.
+Models are loaded once per process (module-level registry) and shared between clients.
+"""
+import hashlib
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass
+
+from servicemate import config
+
+
+@dataclass
+class LLMResult:
+    text: str
+    tokens_in: int
+    tokens_out: int
+    latency_ms: int
+    cache_hit: bool = False
+
+
+_LOADED: dict = {}                  # model path -> (tokenizer, model)
+_LOAD_LOCK = threading.Lock()
+_GEN_LOCK = threading.Lock()        # one GPU generation at a time (Streamlit reruns are threaded)
+
+
+def _load(model_key: str):
+    cfg = config.MODELS[model_key]
+    with _LOAD_LOCK:
+        if cfg["name"] not in _LOADED:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+            dtype = getattr(torch, cfg.get("dtype", "bfloat16"))
+            tok = AutoTokenizer.from_pretrained(cfg["name"])
+            model = AutoModelForCausalLM.from_pretrained(cfg["name"], torch_dtype=dtype).to(config.DEVICE)
+            model.eval()
+            # TODO[M4]: optional 4-bit load (bitsandbytes) as a Task 5(b) optimisation variant.
+            _LOADED[cfg["name"]] = (tok, model)
+        return _LOADED[cfg["name"]]
+
+
+def get_tokenizer(model_key: str):
+    """Real tokenizer of the model; used by memory/budget.py for exact token counts (Task 6)."""
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(config.MODELS[model_key]["name"])
+
+
+class LLMClient:
+    def __init__(self, model_key: str, telemetry, cache_dir: str = ".cache"):
+        if model_key not in config.MODELS:
+            raise ValueError(f"unknown model {model_key}")
+        self.model_key = model_key
+        self.cfg = config.MODELS[model_key]
+        self.telemetry = telemetry
+        self.cache_dir = cache_dir
+        os.makedirs(cache_dir, exist_ok=True)
+        self._embedder = None
+
+    def _cache_path(self, messages, temperature, json_mode, max_tokens) -> str:
+        blob = json.dumps([self.cfg["name"], messages, temperature, json_mode, max_tokens, config.SEED],
+                          sort_keys=True)
+        return os.path.join(self.cache_dir, hashlib.sha256(blob.encode()).hexdigest() + ".json")
+
+    def chat(self, messages: list[dict], *, temperature: float = 0.0,
+             json_mode: bool = False, max_tokens: int = 400,
+             purpose: str = "parse", case_id: str | None = None,
+             use_cache: bool = True) -> LLMResult:
+        """Generate a reply and log it (event=llm_call) with exact token counts.
+
+        Only deterministic calls (temperature == 0) are cached/replayed; hits are logged cache_hit=true.
+        TODO[M2]: per-purpose generation settings (parse=0, reply=0.3, ...) from experiments.
+        """
+        path = self._cache_path(messages, temperature, json_mode, max_tokens)
+        cacheable = use_cache and temperature == 0
+        if cacheable and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            res = LLMResult(d["text"], d["tokens_in"], d["tokens_out"], 0, cache_hit=True)
+            self._log(res, temperature, purpose, case_id, d["latency_ms"])
+            return res
+
+        import torch
+        tok, model = _load(self.model_key)
+        if json_mode:   # no native JSON mode locally: steer by instruction, validate in code (Task 2c)
+            messages = messages + [{"role": "user", "content": "Respond with a single valid JSON object only."}]
+        input_ids = tok.apply_chat_template(messages, add_generation_prompt=True,
+                                            return_tensors="pt").to(model.device)
+        n_in = int(input_ids.shape[1])
+        gen_kwargs = dict(max_new_tokens=max_tokens, pad_token_id=tok.eos_token_id)
+        if temperature > 0:
+            gen_kwargs.update(do_sample=True, temperature=temperature, top_p=0.9)
+        else:
+            gen_kwargs.update(do_sample=False)
+
+        with _GEN_LOCK:
+            torch.manual_seed(config.SEED)
+            t0 = time.perf_counter()
+            with torch.no_grad():
+                out = model.generate(input_ids, **gen_kwargs)
+            if config.DEVICE == "cuda":
+                torch.cuda.synchronize()
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+
+        new_ids = out[0, n_in:]
+        text = tok.decode(new_ids, skip_special_tokens=True).strip()
+        res = LLMResult(text, n_in, int(new_ids.shape[0]), latency_ms)
+        if cacheable:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"text": text, "tokens_in": n_in, "tokens_out": res.tokens_out,
+                           "latency_ms": latency_ms}, f)
+        self._log(res, temperature, purpose, case_id, latency_ms)
+        return res
+
+    def _log(self, res: LLMResult, temperature, purpose, case_id, original_latency_ms):
+        self.telemetry.log("llm_call", model=self.model_key, model_name=self.cfg["name"], purpose=purpose,
+                           temperature=temperature, tokens_in=res.tokens_in, tokens_out=res.tokens_out,
+                           latency_ms=res.latency_ms, cache_hit=res.cache_hit,
+                           original_latency_ms=original_latency_ms, case_id=case_id)
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """Local sentence-transformers embedding (Task 4c-B), normalised vectors."""
+        if self._embedder is None:
+            from sentence_transformers import SentenceTransformer
+            self._embedder = SentenceTransformer(config.EMBEDDING_MODEL, device=config.DEVICE)
+        return self._embedder.encode(texts, normalize_embeddings=True).tolist()
