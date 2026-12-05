@@ -2,7 +2,8 @@
 
 Who uses what:
   M1: FakeLLM (scripted ReAct JSON), FakeMemory, FakeBudget        -> tools/agent tests
-  M2: FakeLLM (scripted parse outputs, incl. malformed JSON)       -> validators/recovery tests
+  M2: FakeLLM (scripted parse outputs, incl. malformed JSON),
+      FakeRuleRepo (owned appliances/visits)                       -> validators/recovery tests
   M3: FakeLLM (summaries), FakeTools (schemas for budget pruning)  -> memory/budget tests
   M4: all fakes                                                    -> eval harness / logger tests
 """
@@ -71,3 +72,27 @@ class ListLog:
 
     def log(self, event, **fields):
         self.events.append({"event": event, **fields})
+
+
+class FakeRuleRepo:
+    """Stub for the read lookups M2's validators need (validators.RuleRepo). Customer-scoped:
+    someone else's id returns None, like an unknown id."""
+
+    def __init__(self, appliances: dict[str, dict] | None = None, visits: dict[str, dict] | None = None):
+        self.appliances = appliances or {}     # appliance_id -> {"customer_id", "type", ...}
+        self.visits = visits or {}             # visit_id -> {"customer_id", "appliance_id", "status", "date", "window"}
+
+    def get_appliance(self, customer_id, appliance_id):
+        a = self.appliances.get(appliance_id)
+        return a if a and a["customer_id"] == customer_id else None
+
+    def get_visit(self, customer_id, visit_id):
+        v = self.visits.get(visit_id)
+        return {"visit_id": visit_id, **v} if v and v["customer_id"] == customer_id else None
+
+    def active_visit_for(self, customer_id, appliance_id):
+        for vid, v in self.visits.items():
+            if (v["customer_id"] == customer_id and v["appliance_id"] == appliance_id
+                    and v.get("status") in ("scheduled", "booked", "confirmed")):
+                return {"visit_id": vid, **v}
+        return None
