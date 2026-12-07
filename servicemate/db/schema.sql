@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS customers (customer_id TEXT PRIMARY KEY, name TEXT, p
 CREATE TABLE IF NOT EXISTS appliances (appliance_id TEXT PRIMARY KEY, customer_id TEXT, type TEXT, brand TEXT, purchase_date TEXT);
 CREATE TABLE IF NOT EXISTS warranties (appliance_id TEXT PRIMARY KEY, start_date TEXT, end_date TEXT, plan TEXT);
 CREATE TABLE IF NOT EXISTS technicians (tech_id TEXT PRIMARY KEY, name TEXT, skills TEXT);
-CREATE TABLE IF NOT EXISTS slots (slot_id TEXT PRIMARY KEY, tech_id TEXT, date TEXT, window TEXT, booked INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS slots (slot_id TEXT PRIMARY KEY, tech_id TEXT, date TEXT, time_window TEXT, booked INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS visits (visit_id TEXT PRIMARY KEY, customer_id TEXT, appliance_id TEXT, slot_id TEXT,
                                    issue TEXT, status TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS idempotency (key TEXT PRIMARY KEY, result_json TEXT, created_at TEXT);
