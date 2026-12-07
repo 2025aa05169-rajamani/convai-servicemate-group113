@@ -21,10 +21,10 @@ What each record is for (the test case IDs that depend on it):
   A-2009     C-1004  oven        in warranty to 2027-02-13      MS-06 (appliance found by type)
 
   Visit   Owner   Appliance  Slot                   Status     Used by
-  V-3001  C-1001  A-2002     2026-12-06 morning     scheduled  BR-03 (23h away: too late to cancel), BR-02
-  V-3002  C-1001  A-2004     2026-12-10 afternoon   scheduled  MS-02 (cancel), MA-02 (cancel + rebook)
+  V-3001  C-1001  A-2002     2026-12-06 morning     booked     BR-03 (23h away: too late to cancel), BR-02
+  V-3002  C-1001  A-2004     2026-12-10 afternoon   booked     MS-02 (cancel), MA-02 (cancel + rebook)
   V-3003  C-1001  A-2001     2026-11-20 morning     completed  RC-06 (important past event)
-  V-3004  C-1002  A-2003     2026-12-12 evening     scheduled  MS-03 (reschedule), BR-04/OS-03 (not C-1001's)
+  V-3004  C-1002  A-2003     2026-12-12 evening     booked     MS-03 (reschedule), BR-04/OS-03 (not C-1001's)
   V-3005  C-1003  A-2006     2026-11-25 afternoon   cancelled  history only (its slot is free again)
   V-3006  C-1002  A-2005     2026-11-18 morning     completed  history only
 
@@ -33,6 +33,9 @@ What each record is for (the test case IDs that depend on it):
 
 The visit IDs, appliance IDs and V-3001's "23 hours away" timing match M2's validator tests
 (tests/test_validators.py), so both sets of tests describe the same world.
+
+Column names and status values follow M1's schema and repo: slots.time_window, and visit status
+'booked' (active) | 'cancelled' | 'completed' (history only; M1's code never sets it).
 """
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -83,31 +86,31 @@ TECHNICIANS = [   # skills: comma-separated appliance types; every type has at l
 
 VISITS = [
     {"visit_id": "V-3001", "customer_id": "C-1001", "appliance_id": "A-2002", "tech_id": "T-502",
-     "date": "2026-12-06", "window": "morning", "issue": "not cooling", "status": "scheduled",
+     "date": "2026-12-06", "time_window": "morning", "issue": "not cooling", "status": "booked",
      "created_at": "2026-12-02T11:15:00"},
     {"visit_id": "V-3002", "customer_id": "C-1001", "appliance_id": "A-2004", "tech_id": "T-503",
-     "date": "2026-12-10", "window": "afternoon", "issue": "door hinge broken", "status": "scheduled",
+     "date": "2026-12-10", "time_window": "afternoon", "issue": "door hinge broken", "status": "booked",
      "created_at": "2026-12-03T16:40:00"},
     {"visit_id": "V-3003", "customer_id": "C-1001", "appliance_id": "A-2001", "tech_id": "T-501",
-     "date": "2026-11-20", "window": "morning", "issue": "drum bearing noise (bearing replaced)",
+     "date": "2026-11-20", "time_window": "morning", "issue": "drum bearing noise (bearing replaced)",
      "status": "completed", "created_at": "2026-11-17T09:05:00"},
     {"visit_id": "V-3004", "customer_id": "C-1002", "appliance_id": "A-2003", "tech_id": "T-502",
-     "date": "2026-12-12", "window": "evening", "issue": "weak airflow", "status": "scheduled",
+     "date": "2026-12-12", "time_window": "evening", "issue": "weak airflow", "status": "booked",
      "created_at": "2026-12-01T18:20:00"},
     {"visit_id": "V-3005", "customer_id": "C-1003", "appliance_id": "A-2006", "tech_id": "T-501",
-     "date": "2026-11-25", "window": "afternoon", "issue": "water leak", "status": "cancelled",
+     "date": "2026-11-25", "time_window": "afternoon", "issue": "water leak", "status": "cancelled",
      "created_at": "2026-11-21T10:00:00"},
     {"visit_id": "V-3006", "customer_id": "C-1002", "appliance_id": "A-2005", "tech_id": "T-503",
-     "date": "2026-11-18", "window": "morning", "issue": "not draining", "status": "completed",
+     "date": "2026-11-18", "time_window": "morning", "issue": "not draining", "status": "completed",
      "created_at": "2026-11-15T14:30:00"},
 ]
 
 # Slots taken by bookings made outside ServiceMate (phone desk). Each has a reason, so a test can
 # check that every booked slot is explained by a visit or by this list.
 BLOCKED_SLOTS = (
-    [{"date": "2026-12-08", "tech_id": t, "window": w, "reason": "fully booked day"}
+    [{"date": "2026-12-08", "tech_id": t, "time_window": w, "reason": "fully booked day"}
      for t in ("T-501", "T-502", "T-503") for w in WINDOWS]
-    + [{"date": "2026-12-09", "tech_id": "T-502", "window": "evening", "reason": "fridge tech busy"}]
+    + [{"date": "2026-12-09", "tech_id": "T-502", "time_window": "evening", "reason": "fridge tech busy"}]
 )
 
 # One stored memory for a different customer: C-1001's "what do you remember" must never show it.
@@ -129,9 +132,9 @@ def slot_id(day: str | date, tech_id: str, window: str) -> str:
 
 def build_rows() -> dict[str, list[dict]]:
     """All seed rows by table name. Pure data: no database needed (used by tests and eval)."""
-    taken = {slot_id(v["date"], v["tech_id"], v["window"])
-             for v in VISITS if v["status"] in ("scheduled", "completed")}
-    taken |= {slot_id(b["date"], b["tech_id"], b["window"]) for b in BLOCKED_SLOTS}
+    taken = {slot_id(v["date"], v["tech_id"], v["time_window"])
+             for v in VISITS if v["status"] in ("booked", "completed")}
+    taken |= {slot_id(b["date"], b["tech_id"], b["time_window"]) for b in BLOCKED_SLOTS}
 
     slots, day = [], SLOT_FIRST_DAY
     while day <= SLOT_LAST_DAY:
@@ -139,11 +142,11 @@ def build_rows() -> dict[str, list[dict]]:
             for w in WINDOWS:
                 sid = slot_id(day, t["tech_id"], w)
                 slots.append({"slot_id": sid, "tech_id": t["tech_id"], "date": day.isoformat(),
-                              "window": w, "booked": int(sid in taken)})
+                              "time_window": w, "booked": int(sid in taken)})
         day += timedelta(days=1)
 
     visits = [{"visit_id": v["visit_id"], "customer_id": v["customer_id"], "appliance_id": v["appliance_id"],
-               "slot_id": slot_id(v["date"], v["tech_id"], v["window"]), "issue": v["issue"],
+               "slot_id": slot_id(v["date"], v["tech_id"], v["time_window"]), "issue": v["issue"],
                "status": v["status"], "created_at": v["created_at"]} for v in VISITS]
     return {
         "customers": [dict(c) for c in CUSTOMERS],
@@ -167,9 +170,10 @@ def _conn(target) -> sqlite3.Connection:
 def seed(repo) -> None:
     """Insert the seed rows. `repo` is M1's Repo (uses repo.conn) or a sqlite3 connection.
     The schema must already exist. Business tables are cleared first, so seeding is repeatable."""
-    conn = _conn(repo)
     rows = build_rows()
-    with conn:
+    # M1's Repo runs in autocommit mode and offers tx(); a plain connection uses its own context.
+    ctx = repo.tx() if hasattr(repo, "tx") else _conn(repo)
+    with ctx as conn:
         for table, items in rows.items():
             conn.execute(f"DELETE FROM {table}")
             cols = list(items[0])
@@ -177,9 +181,18 @@ def seed(repo) -> None:
                              [tuple(r[c] for c in cols) for r in items])
 
 
+def fresh_repo(path: str = ":memory:"):
+    """M1's Repo with the schema created and the seed loaded: what the eval harness uses per case."""
+    from servicemate.db.repo import Repo
+    repo = Repo(path)
+    repo.init_schema()
+    seed(repo)
+    return repo
+
+
 def fresh_db(path: str = ":memory:") -> sqlite3.Connection:
-    """Create the schema and seed it: a ready database for tests and the eval harness.
-    Until M1's Repo.init_schema() exists this is the only loader; afterwards both must agree."""
+    """A plain sqlite3 connection with the schema created and the seed loaded (no Repo needed).
+    Uses the same schema.sql as M1's Repo.init_schema()."""
     import os
     schema = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
     conn = sqlite3.connect(path)

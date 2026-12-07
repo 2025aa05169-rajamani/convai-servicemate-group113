@@ -60,7 +60,7 @@ class Turn(_Strict):
 class ActiveVisit(_Strict):
     appliance_id: str
     date: str
-    window: Literal["morning", "afternoon", "evening"]
+    time_window: Literal["morning", "afternoon", "evening"]
 
 
 class EndState(_Strict):

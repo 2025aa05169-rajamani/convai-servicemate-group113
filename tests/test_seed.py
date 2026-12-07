@@ -18,7 +18,8 @@ def db():
 
 
 class SqliteRuleRepo:
-    """Minimal customer-scoped RuleRepo over the seeded DB (what M1's Repo must also provide)."""
+    """Customer-scoped RuleRepo (M2's validator protocol) over the seeded DB. It aliases
+    time_window AS window because M2's validators still read `window`."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -29,7 +30,7 @@ class SqliteRuleRepo:
         return dict(r) if r else None
 
     def _visit(self, where, args):
-        r = self.conn.execute("SELECT v.*, s.date, s.window FROM visits v JOIN slots s USING (slot_id) "
+        r = self.conn.execute("SELECT v.*, s.date, s.time_window, s.time_window AS window FROM visits v JOIN slots s USING (slot_id) "
                               f"WHERE {where}", args).fetchone()
         return dict(r) if r else None
 
@@ -37,7 +38,7 @@ class SqliteRuleRepo:
         return self._visit("v.visit_id=? AND v.customer_id=?", (visit_id, customer_id))
 
     def active_visit_for(self, customer_id, appliance_id):
-        return self._visit("v.customer_id=? AND v.appliance_id=? AND v.status='scheduled'",
+        return self._visit("v.customer_id=? AND v.appliance_id=? AND v.status='booked'",
                            (customer_id, appliance_id))
 
 
@@ -84,7 +85,7 @@ def test_visits_are_consistent(db):
 
 def test_every_booked_slot_is_explained(db):
     by_visit = {r[0] for r in db.execute("SELECT slot_id FROM visits WHERE status != 'cancelled'")}
-    blocked = {S.slot_id(b["date"], b["tech_id"], b["window"]) for b in S.BLOCKED_SLOTS}
+    blocked = {S.slot_id(b["date"], b["tech_id"], b["time_window"]) for b in S.BLOCKED_SLOTS}
     booked = {r[0] for r in db.execute("SELECT slot_id FROM slots WHERE booked = 1")}
     assert booked == by_visit | blocked
 

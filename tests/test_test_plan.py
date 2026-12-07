@@ -136,13 +136,13 @@ def test_expected_bookings_are_possible(case):
         day = v.date
         assert case.today.date().isoformat() <= day <= (case.today.date()
                                                          + timedelta(days=BOOKING_HORIZON_DAYS)).isoformat()
-        free = [s for s in SLOTS.values() if s["date"] == day and s["window"] == v.window
+        free = [s for s in SLOTS.values() if s["date"] == day and s["time_window"] == v.time_window
                 and not s["booked"] and a["type"] in SKILLS[s["tech_id"]]]
-        assert free, f"no free {a['type']} slot on {day} {v.window}"
+        assert free, f"no free {a['type']} slot on {day} {v.time_window}"
 
 
 def test_ms05_first_choice_is_really_full():
-    fridge_evening = [s for s in SLOTS.values() if s["date"] == "2026-12-09" and s["window"] == "evening"
+    fridge_evening = [s for s in SLOTS.values() if s["date"] == "2026-12-09" and s["time_window"] == "evening"
                       and "fridge" in SKILLS[s["tech_id"]]]
     assert fridge_evening and all(s["booked"] for s in fridge_evening)
 

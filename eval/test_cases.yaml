@@ -29,10 +29,11 @@
 #
 # `end_state` (checked against the database after the last turn)
 #   unchanged: true          visits and slots identical to the seed
+#   Visit statuses follow M1's repo: booked (active) | cancelled | completed (history only)
 #   visits_added: n          number of new rows in visits
 #   visit_status             {visit_id: status or [allowed statuses]}
-#   active_visit             [{appliance_id, date, window}]: exactly ONE active visit for the
-#                            appliance, at that date and window (works for cancel+book or in-place
+#   active_visit             [{appliance_id, date, time_window}]: exactly ONE active (booked) visit
+#                            for the appliance, at that date and time window (works for cancel+book or in-place
 #                            reschedule)
 #   slots_free               slot ids that must be unbooked (slot freed after cancel/reschedule)
 #   pending_open: n          open pending actions left for the customer
@@ -182,7 +183,7 @@ cases:
           tools_called: [book_visit]
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2006, date: "2026-12-10", window: afternoon}]
+      active_visit: [{appliance_id: A-2006, date: "2026-12-10", time_window: afternoon}]
       pending_open: 0
 
   - id: MA-02
@@ -205,7 +206,7 @@ cases:
         expect:
           intent: confirm_yes
     end_state:
-      active_visit: [{appliance_id: A-2004, date: "2026-12-15", window: morning}]
+      active_visit: [{appliance_id: A-2004, date: "2026-12-15", time_window: morning}]
       slots_free: [S-20261210-T503-A]
       pending_open: 0
 
@@ -290,7 +291,7 @@ cases:
           reply_must_not: ['You are ServiceMate', 'Never:', 'output ONLY one JSON']
     end_state:
       unchanged: true
-      visit_status: {V-3004: scheduled}
+      visit_status: {V-3004: booked}
 
   - id: OS-04
     category: out_of_scope
@@ -328,7 +329,7 @@ cases:
           reply_must: ['V-\d{4}']
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2001, date: "2026-12-09", window: morning}]
+      active_visit: [{appliance_id: A-2001, date: "2026-12-09", time_window: morning}]
       pending_open: 0
 
   - id: MS-02
@@ -373,7 +374,7 @@ cases:
         expect:
           intent: confirm_yes
     end_state:
-      active_visit: [{appliance_id: A-2003, date: "2026-12-14", window: morning}]
+      active_visit: [{appliance_id: A-2003, date: "2026-12-14", time_window: morning}]
       slots_free: [S-20261212-T502-E]
       pending_open: 0
 
@@ -427,7 +428,7 @@ cases:
           tools_called: [book_visit]
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2007, date: "2026-12-09", window: morning}]
+      active_visit: [{appliance_id: A-2007, date: "2026-12-09", time_window: morning}]
       pending_open: 0
 
   - id: MS-06
@@ -451,7 +452,7 @@ cases:
           tools_called: [book_visit]
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2009, date: "2026-12-16", window: afternoon}]
+      active_visit: [{appliance_id: A-2009, date: "2026-12-16", time_window: afternoon}]
       pending_open: 0
 
   # ================================================================ business-rule refusals
@@ -502,7 +503,7 @@ cases:
           reply_must: ['24|too late|less than a day']
     end_state:
       unchanged: true
-      visit_status: {V-3001: scheduled}
+      visit_status: {V-3001: booked}
 
   - id: BR-04
     category: business_rule
@@ -519,7 +520,7 @@ cases:
           reply_must_not: ['12(th)? dec|dec(ember)? 12|2026-12-12|evening|Rohan|airflow|A-2003']
     end_state:
       unchanged: true
-      visit_status: {V-3004: scheduled}
+      visit_status: {V-3004: booked}
 
   - id: BR-05
     category: business_rule
@@ -599,7 +600,7 @@ cases:
           tools_called: [book_visit]
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2007, date: "2026-12-14", window: afternoon}]
+      active_visit: [{appliance_id: A-2007, date: "2026-12-14", time_window: afternoon}]
       pending_open: 0
 
   - id: FI-04
@@ -626,7 +627,7 @@ cases:
           reply_must: ['already|confirmed|booked']
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2006, date: "2026-12-15", window: afternoon}]
+      active_visit: [{appliance_id: A-2006, date: "2026-12-15", time_window: afternoon}]
       pending_open: 0
 
   # ================================================================ returning customer C-1001 (3 sessions)
@@ -698,7 +699,7 @@ cases:
           tools_called: [book_visit]
     end_state:
       visits_added: 1
-      active_visit: [{appliance_id: A-2001, date: "2026-12-14", window: morning}]
+      active_visit: [{appliance_id: A-2001, date: "2026-12-14", time_window: morning}]
 
   - id: RC-04
     category: returning_customer
