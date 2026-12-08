@@ -26,6 +26,7 @@ st.title("ServiceMate – Appliance Repair Desk")
 @st.cache_resource(show_spinner="Starting ServiceMate...")
 def get_manager(model_key: str):
     """Build the ConversationManager once per model (cached across reruns)."""
+    from servicemate.agent.baseline import PlanExecuteBaseline
     from servicemate.agent.react import ReActAgent
     from servicemate.agent.verifier import Verifier
     from servicemate.conversation.manager import ConversationManager
@@ -54,6 +55,7 @@ def get_manager(model_key: str):
     return ConversationManager(
         llm=llm, repo=repo, registry=registry, agent=agent, memory=memory,
         budget=budget, verifier=Verifier(), telemetry=telemetry, prompts=prompts,
+        baseline=PlanExecuteBaseline(llm, registry, telemetry, config.MAX_REACT_STEPS),
     )
 
 
@@ -98,6 +100,13 @@ with st.sidebar:
     if st.button("New session", use_container_width=True):
         new_session()
         st.rerun()
+
+    st.header("Experiment switches")
+    use_baseline = st.checkbox("Use baseline (plan-then-execute)", value=False,
+                               help="Checked: baseline agent. Unchecked: the ReAct agent.")
+    use_improvements = st.checkbox("Enable own improvements + 3k token budget", value=True,
+                                   help="Checked: tuned prompt (system_v2), reply verifier and BudgetManager "
+                                        f"({config.CONTEXT_LIMIT} tokens). Unchecked: all three are disabled.")
 
     # M3: token budget panel (Task 6)
     st.header("Token budget")
@@ -166,6 +175,9 @@ if user_text:
         with st.spinner("Thinking..."):
             try:
                 manager = get_manager(MODEL_OPTIONS[model_label])
+                manager.use_baseline = use_baseline
+                manager.use_improvements = use_improvements
+                manager.pb.enabled = use_improvements
                 result = manager.handle_turn(customer, st.session_state.session_id, user_text)
                 reply = result.get("reply", "")
                 st.session_state.last_budget = as_dict(result.get("budget_report"))
