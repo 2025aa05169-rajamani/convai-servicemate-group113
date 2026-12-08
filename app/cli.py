@@ -56,6 +56,10 @@ def build_manager(model_key: str):
     run_id = f"cli_{uuid.uuid4().hex[:8]}"
     telemetry = Telemetry(run_id, config.LOG_DIR)
     repo = Repo(config.DB_PATH)
+    repo.init_schema()                                   # CREATE TABLE IF NOT EXISTS - safe on every start
+    if not repo.conn.execute("SELECT 1 FROM customers LIMIT 1").fetchone():
+        from servicemate.db.seed import seed
+        seed(repo)                                       # first run only: never wipe existing data
     llm = LLMClient(model_key, telemetry)
     registry = ToolRegistry(repo, telemetry)
     agent = ReActAgent(llm, registry, telemetry, config.MAX_REACT_STEPS)
@@ -175,6 +179,8 @@ def send(s: Session, text: str, verbose: bool):
     s.last_budget = result.get("budget_report") or {}
     s.last_state = result.get("state") or {}
     print("bot> " + str(result.get("reply", "")))
+    if result.get("route") == "parse_failed" and getattr(mgr, "last_error", ""):
+        print(f"     [cause: {mgr.last_error[:300]}]")
     if s.last_state.get("stage") == "AWAITING_CONFIRM":
         print("     (confirmation required: reply 'yes' or 'no')")
     if verbose:

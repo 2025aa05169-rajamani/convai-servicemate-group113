@@ -40,6 +40,10 @@ def get_manager(model_key: str):
     run_id = f"ui_{uuid.uuid4().hex[:8]}"
     telemetry = Telemetry(run_id, config.LOG_DIR)
     repo = Repo(config.DB_PATH)
+    repo.init_schema()                                   # CREATE TABLE IF NOT EXISTS - safe on every start
+    if not repo.conn.execute("SELECT 1 FROM customers LIMIT 1").fetchone():
+        from servicemate.db.seed import seed
+        seed(repo)                                       # first run only: never wipe existing data
     llm = LLMClient(model_key, telemetry)
     registry = ToolRegistry(repo, telemetry)
     agent = ReActAgent(llm, registry, telemetry, config.MAX_REACT_STEPS)

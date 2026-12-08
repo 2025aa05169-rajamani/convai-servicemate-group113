@@ -104,6 +104,7 @@ class ConversationManager:
         self.now_fn = now_fn or getattr(registry, "now_fn", config.now)    # one clock for tools and manager
         self.pb = _SafeBudget(budget)
         self.use_improvements = True                  # True: tuned prompt (system_v2) + budget manager
+        self.last_error = ""                          # last swallowed LLM error (for UI/CLI diagnostics)
         self._history: dict[str, list[dict]] = {}     # TODO[M3]: replace with ShortTermMemory strategies
         self._turn_results: list[ToolResult] = []
 
@@ -197,11 +198,14 @@ class ConversationManager:
                  "scratchpad": [], "user": user_text}
         messages = self.pb.build_prompt(parts)[0]
         error = ""
+        self.last_error = ""
         for _ in range(2):          # TODO[M2]: replace with recovery.recover() ladder
             try:
                 res = self.llm.chat(messages, temperature=0.0, json_mode=True, max_tokens=300, purpose="parse")
             except Exception as e:
-                error = str(e)
+                error = f"{type(e).__name__}: {e}"
+                self.telemetry.log("parse_llm_error", session_id=state.session_id, error=error[:300])
+                self.last_error = error
                 continue
             parsed, error = self._check(res.text, state.customer_id, now)
             if parsed is not None:
@@ -210,6 +214,7 @@ class ConversationManager:
                                    {"role": "user", "content": f"Invalid output ({error}). Reply with only the "
                                                                "JSON object in the specified format."}]
         self.telemetry.log("parse_failed", session_id=state.session_id, error=error[:120])
+        self.last_error = self.last_error or error
         return None
 
     def _check(self, raw: str, customer_id: str, now):
