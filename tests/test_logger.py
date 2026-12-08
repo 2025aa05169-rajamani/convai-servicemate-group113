@@ -98,6 +98,16 @@ def test_debug_log_keeps_scrubbed_text_only_when_enabled(tmp_path):
 
 
 # ----------------------------------------------------------------------------- schema + format
+def test_common_fields_cannot_be_overwritten(tel, tmp_path):
+    with pytest.raises(SchemaError, match="reserved field 'run_id'"):
+        tel.log("validation", ok=True, codes=[], run_id="agent-123")
+    lenient = Telemetry("l2", str(tmp_path), strict=False)
+    rec = lenient.log("validation", ok=True, codes=[], run_id="agent-123", ts="yesterday")
+    assert rec["run_id"] == "l2" and isinstance(rec["ts"], float)
+    assert rec["caller_run_id"] == "agent-123" and rec["caller_ts"] == "yesterday"
+    assert len(rec["schema_errors"]) == 2
+
+
 def test_strict_mode_rejects_missing_fields_and_unknown_events(tel):
     with pytest.raises(SchemaError, match="tokens_out"):
         tel.log("llm_call", model="qwen7b", purpose="parse", tokens_in=10, latency_ms=5, cache_hit=False)
@@ -162,3 +172,80 @@ def test_recovery_ladder_events_pass_schema(tel):
     ladder.handle([{"role": "user", "content": "book my washer"}], "not json", "C-1001",
                   datetime(2026, 12, 5, 10), case_id="MD-01")
     assert {e["event"] for e in read_events(tel.path)} >= {"validation", "recovery"}
+
+
+# ----------------------------------------------------------------------------- agent + manager, end to end
+def _agent_world(tel):
+    from servicemate.db import seed as S
+    from servicemate.tools.registry import ToolRegistry
+    repo = S.fresh_repo()
+    return repo, ToolRegistry(repo, tel, now_fn=lambda: S.DEFAULT_TODAY), S
+
+
+def test_react_agent_events_pass_schema(tel):
+    """Strict logging through a crash, a resume and a give-up: every event fits the schema and keeps
+    the eval run's run_id (the agent's own checkpoint id is logged as agent_run_id)."""
+    from types import SimpleNamespace
+
+    from servicemate.agent.react import ReActAgent
+    from servicemate.fakes import FakeLLM
+    repo, reg, S = _agent_world(tel)
+    state, parsed = SimpleNamespace(customer_id="C-1001", session_id="s1"), SimpleNamespace(intent="book_visit")
+    avail = json.dumps({"action": "check_availability",
+                        "args": {"date": "2026-12-10", "time_window": "morning", "appliance_type": "washer"}})
+    propose = json.dumps({"action": "propose_booking",
+                          "args": {"appliance_id": "A-2001", "slot_id": S.slot_id("2026-12-10", "T-501", "morning")}})
+
+    class CrashLLM(FakeLLM):
+        def chat(self, messages, **kw):
+            if self.i >= 1:
+                raise RuntimeError("process killed")
+            return super().chat(messages, **kw)
+
+    with pytest.raises(RuntimeError):
+        ReActAgent(CrashLLM([avail]), reg, tel).run(state, parsed, None, user_text="book my washer")
+    run_id = repo._one("SELECT run_id FROM agent_runs ORDER BY rowid DESC LIMIT 1")["run_id"]
+    assert ReActAgent(FakeLLM([propose]), reg, tel).resume(run_id).status == "awaiting_confirmation"
+    assert ReActAgent(FakeLLM(["not json"]), reg, tel).run(state, parsed, None, user_text="x").status == "failed"
+
+    events = list(read_events(tel.path))
+    assert {e["event"] for e in events} >= {"react_step", "react_stop", "react_resume", "tool_call"}
+    assert all(e["run_id"] == "t1" and "schema_errors" not in e for e in events)
+    assert next(e for e in events if e["event"] == "react_resume")["agent_run_id"] == run_id
+
+
+def test_conversation_manager_events_pass_schema(tel):
+    """A booking with confirmation, a parse failure and a crashing agent, all with strict logging."""
+    from servicemate.agent.react import ReActAgent
+    from servicemate.agent.verifier import Verifier
+    from servicemate.conversation.manager import ConversationManager
+    from servicemate.fakes import FakeBudget, FakeLLM, FakeMemory
+    repo, reg, S = _agent_world(tel)
+
+    def parse(intent, **slots):
+        return json.dumps({"intent": intent, "slots": slots, "missing_slots": [], "secondary_intents": [],
+                           "memory_candidates": [], "needs_agent": True})
+
+    def manager(script, agent=None):
+        llm = FakeLLM(script)
+        return ConversationManager(llm, repo, reg, agent or ReActAgent(llm, reg, tel), FakeMemory(), FakeBudget(),
+                                   Verifier(), tel, {})
+
+    book = manager([parse("book_visit", appliance_id="A-2001", date="2026-12-10", time_window="morning"),
+                    json.dumps({"action": "propose_booking", "args": {
+                        "appliance_id": "A-2001", "slot_id": S.slot_id("2026-12-10", "T-501", "morning")}})])
+    assert book.handle_turn("C-1001", "s1", "Book my washer, 10 Dec morning", case_id="MD-01")["route"] == "agent"
+    assert "booked" in book.handle_turn("C-1001", "s1", "yes", case_id="MD-01")["reply"]
+    assert manager(["garbage"]).handle_turn("C-1002", "s2", "hello?")["route"] == "parse_failed"
+
+    class BoomAgent:
+        def run(self, *a, **kw):
+            raise RuntimeError("boom")
+    boom = manager([parse("check_warranty", appliance_id="A-2003")], agent=BoomAgent())
+    assert boom.handle_turn("C-1002", "s3", "is my AC covered?")["route"] == "error"
+
+    events = list(read_events(tel.path))
+    assert {e["event"] for e in events} >= {"turn", "budget", "tool_call", "react_step", "parse_failed",
+                                            "turn_error"}
+    assert all(e["run_id"] == "t1" and "schema_errors" not in e for e in events)
+    assert "C-100" not in json.dumps(events)
