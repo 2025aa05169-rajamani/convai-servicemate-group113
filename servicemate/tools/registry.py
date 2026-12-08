@@ -25,6 +25,7 @@ class ToolRegistry:
         self.tools: dict[str, Tool] = {t.name: t for t in build_tools()}
         self.log_ctx: dict = {}              # manager sets case_id / session_id / turn for each turn
         self.fail_next: dict[str, str] = {}  # failure injection: {tool_name: "TIMEOUT" | "DB_ERROR"}
+        self.injector = None                 # optional tools.failures.FailureInjector (persistent rules, M4)
 
     # ------------------------------------------------------------------ failure injection (Task 3d tests)
     def inject_failure(self, tool: str, kind: str = "TIMEOUT"):
@@ -71,6 +72,10 @@ class ToolRegistry:
         elif name in self.fail_next:
             kind = self.fail_next.pop(name)
             res = ToolResult(ok=False, error_code=kind, error=f"{kind}: the booking system is not responding.")
+            extra["injected"] = kind
+        elif self.injector is not None and (injected := self.injector.maybe_fail(name)) is not None:
+            res = injected
+            extra["injected"] = injected.error_code
         else:
             ctx = ToolContext(self.repo, customer_id, self.now_fn(), confirmed_token, extra)
             try:
