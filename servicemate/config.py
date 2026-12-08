@@ -2,6 +2,12 @@
 import os
 from datetime import datetime
 
+try:                                  # load .env if python-dotenv is installed
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 # Local PyTorch/transformers models (HF hub ids). Override paths via env for offline cloud nodes.
 # qwen7b  : primary  (best JSON/tool-call following of the three families at this size)
 # llama3b : second model for the Task 5(a) comparison (smaller, faster, different family)

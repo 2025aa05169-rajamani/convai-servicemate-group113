@@ -1,0 +1,2 @@
+{"ts": 1796712248.3120253, "run_id": "ui_62fc5f94", "event": "turn_error", "session_id": "S-c2b8438f", "turn": 1, "error": "OSError"}
+{"ts": 1796712248.3247328, "run_id": "ui_62fc5f94", "event": "turn", "session_id": "S-c2b8438f", "turn": 1, "case_id": null, "route": "error", "intent": null, "stage": "IDLE", "latency_ms": 6405, "customer_pseudo": "6e5cb32fa7"}
