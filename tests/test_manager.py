@@ -1,0 +1,117 @@
+"""Owner: M1. End-to-end conversation flow through ConversationManager with a scripted fake LLM."""
+import json
+
+import pytest
+
+from servicemate.agent.react import ReActAgent
+from servicemate.agent.verifier import Verifier
+from servicemate.conversation.manager import ConversationManager
+from servicemate.fakes import FakeBudget, FakeLLM, FakeMemory
+
+C1 = "C-1001"
+
+
+def parse(intent, **slots):
+    return json.dumps({"intent": intent, "slots": slots, "missing_slots": [], "secondary_intents": [],
+                       "memory_candidates": [], "needs_agent": intent not in ("out_of_scope", "faq")})
+
+
+def make(registry, log, repo, script):
+    llm = FakeLLM(script)
+    agent = ReActAgent(llm, registry, log)
+    mgr = ConversationManager(llm, repo, registry, agent, FakeMemory(), FakeBudget(), Verifier(), log, {})
+    return mgr, llm
+
+
+def test_book_flow_requires_explicit_yes(registry, log, repo):
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
+              json.dumps({"action": "check_availability",
+                          "args": {"date": "2026-12-10", "time_window": "morning", "appliance_type": "washer"}}),
+              json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
+    mgr, llm = make(registry, log, repo, script)
+
+    t1 = mgr.handle_turn(C1, "S1", "Book a technician for my washer on 10 Dec morning")
+    assert t1["state"]["stage"] == "AWAITING_CONFIRM" and "Shall I go ahead" in t1["reply"]
+    assert len(repo.list_visits(C1)) == 1                       # nothing booked yet
+
+    calls_before = len(llm.calls)
+    t2 = mgr.handle_turn(C1, "S1", "yes")
+    assert len(llm.calls) == calls_before                      # confirmation needs no LLM call
+    assert "V-5003" in t2["reply"] and "booked" in t2["reply"]
+    assert len(repo.list_visits(C1)) == 2 and t2["state"]["stage"] == "IDLE"
+
+    t3 = mgr.handle_turn(C1, "S1", "yes")                      # repeated yes must not book again
+    assert "nothing waiting" in t3["reply"].lower() and len(repo.list_visits(C1)) == 2
+
+
+def test_no_withdraws_pending_change(registry, log, repo):
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+              json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
+    mgr, _ = make(registry, log, repo, script)
+    mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    t = mgr.handle_turn(C1, "S1", "no")
+    assert "haven't made any change" in t["reply"] and len(repo.list_visits(C1)) == 1
+    assert repo.get_slot("SL-001")["booked"] == 0
+
+
+def test_missing_details_are_asked_not_guessed(registry, log, repo):
+    mgr, llm = make(registry, log, repo, [parse("book_visit")])
+    t = mgr.handle_turn(C1, "S1", "I want to book a technician")
+    assert t["route"] == "clarify" and "appliance ID" in t["reply"] and "A-1001" in t["reply"]
+    assert len(llm.calls) == 1 and t["tool_results"][0]["ok"]   # only the appliance list lookup, no agent
+
+
+def test_slots_persist_across_turns(registry, log, repo):
+    script = [parse("book_visit", appliance_id="A-1001"),
+              parse("book_visit", date="2026-12-10"),
+              json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
+    mgr, _ = make(registry, log, repo, script)
+    t1 = mgr.handle_turn(C1, "S1", "book my washer")
+    assert "preferred date" in t1["reply"] and "appliance ID" not in t1["reply"]
+    t2 = mgr.handle_turn(C1, "S1", "10 Dec")                    # appliance is remembered, not asked again
+    assert t2["state"]["stage"] == "AWAITING_CONFIRM"
+
+
+def test_out_of_scope_is_refused_without_tools(registry, log, repo):
+    mgr, _ = make(registry, log, repo, [parse("out_of_scope")])
+    t = mgr.handle_turn(C1, "S1", "What's the weather tomorrow?")
+    assert t["route"] == "refuse" and "appliance repair" in t["reply"] and t["tool_results"] == []
+
+
+def test_tool_outage_never_claims_success(registry, log, repo):
+    registry.inject_failure("check_availability", "TIMEOUT")
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+              json.dumps({"action": "check_availability", "args": {"date": "2026-12-10"}})]
+    mgr, _ = make(registry, log, repo, script)
+    t = mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    assert "Nothing was changed" in t["reply"] and len(repo.list_visits(C1)) == 1
+
+
+def test_unsupported_claim_in_reply_is_replaced(registry, log, repo):
+    mgr, _ = make(registry, log, repo, [parse("faq"), "I have booked your visit for tomorrow."])
+    t = mgr.handle_turn(C1, "S1", "Can you sort my visit?")
+    assert "booked" not in t["reply"] and "can't confirm" in t["reply"]
+
+
+def test_malformed_parse_recovers_once_then_gives_up(registry, log, repo):
+    mgr, llm = make(registry, log, repo, ["garbage", parse("out_of_scope")])
+    assert mgr.handle_turn(C1, "S1", "hello?")["route"] == "refuse"
+    mgr2, _ = make(registry, log, repo, ["garbage"])
+    assert mgr2.handle_turn(C1, "S2", "hello?")["route"] == "parse_failed"
+
+
+def test_pending_confirmation_survives_restart(registry, log, repo):
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+              json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
+    mgr, _ = make(registry, log, repo, script)
+    mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    mgr_restarted, _ = make(registry, log, repo, [])           # new manager object, same DB (state is in SQLite)
+    t = mgr_restarted.handle_turn(C1, "S1", "yes")
+    assert "booked" in t["reply"] and len(repo.list_visits(C1)) == 2
+
+
+def test_session_of_another_customer_is_not_accessible(registry, log, repo):
+    mgr, _ = make(registry, log, repo, [parse("out_of_scope")])
+    mgr.handle_turn(C1, "S1", "hi")
+    with pytest.raises(PermissionError):
+        mgr.handle_turn("C-1002", "S1", "hi")
