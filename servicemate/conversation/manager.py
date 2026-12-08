@@ -1,22 +1,372 @@
-"""Conversation manager: the single entry point for UI and eval harness. Owner: M1 (lead), all review."""
+"""Conversation manager: the single entry point for UI and eval harness. Owner: M1 (lead), all review.
+
+It only wires components together through the interfaces in servicemate/contracts.py. Where another
+member's component is still a stub (NotImplementedError), a small built-in fallback keeps the pipeline
+running; each fallback is marked with the TODO of the member who replaces it.
+
+Key safety rules enforced here (not in the prompt):
+  * a change (book / cancel / reschedule) is executed only when the customer's NEXT message is an explicit
+    yes (deterministic regex, not the LLM) and a pending action with a valid token exists;
+  * replies about changes are built from tool results (`done_text`), never from free LLM text;
+  * any other free-text reply goes through the verifier; a failed or unavailable tool is reported honestly.
+"""
+import json
+import re
+import time
+from dataclasses import asdict, is_dataclass
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+from servicemate import config
+from servicemate.agent.common import parse_json_object, simple_build
+from servicemate.contracts import ToolResult
+from servicemate.conversation.schema import TurnParse
+from servicemate.conversation.state import ConversationState, PendingAction, Stage
+from servicemate.tools.registry import TRANSIENT_CODES
+
+REQUIRED_SLOTS = {
+    "check_warranty": ["appliance_id"],
+    "book_visit": ["appliance_id", "date"],
+    "cancel_visit": ["visit_id"],
+    "reschedule": ["visit_id", "date"],
+    "visit_status": ["visit_id"],
+}
+AGENT_INTENTS = set(REQUIRED_SLOTS)
+SLOT_LABELS = {"appliance_id": "the appliance ID", "date": "your preferred date (YYYY-MM-DD)",
+               "visit_id": "the visit ID (e.g. V-5001)"}
+
+REFUSAL = ("I'm sorry, I can only help with appliance repair: warranty checks, booking, rescheduling or "
+           "cancelling technician visits, and remembering your service preferences. Is there something like "
+           "that I can help you with?")
+SAFE_CLAIM_REPLY = ("I can't confirm that any change has been made. I only change bookings after you confirm, "
+                    "and only when the system reports success.")
+GENERIC_ERROR = ("Sorry, something went wrong while handling that. Please try again, or ask me to check "
+                 "your visit status.")
+
+PARSE_HINT = (  # TODO[M2]: replace with the tuned prompt/few-shot examples (system_v2.md)
+    "Describe the customer's latest message as ONE JSON object: "
+    '{"intent": one of [check_warranty, book_visit, cancel_visit, reschedule, visit_status, memory_query, '
+    "memory_update, forget, faq, out_of_scope, confirm_yes, confirm_no, chitchat], "
+    '"slots": {"appliance_id": null, "date": null (YYYY-MM-DD), "time_window": null (morning|afternoon|evening), '
+    '"visit_id": null, "issue": null}, "missing_slots": [], "secondary_intents": [], '
+    '"memory_candidates": [{"key": "", "value": "", "category": "preference|event|profile"}], "needs_agent": false}. '
+    "Today is {today}. Use null for anything the customer did not say - never guess.")
+
+_TAIL = r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm))*[\s.!]*$"
+YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|proceed|do it|please do|"
+                    r"sounds good)" + _TAIL, re.I)
+NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
+CLAIM_RE = re.compile(r"\b(i(?:'ve| have)|has been|have been|is now|successfully|done)\b[^.!?]*"
+                      r"\b(booked|cancell?ed|rescheduled)\b", re.I)
+
+
+def classify_confirmation(text: str) -> str:
+    """'yes' | 'no' | 'other' - deterministic, so a model can never confirm on the customer's behalf."""
+    if YES_RE.match(text):
+        return "yes"
+    if NO_RE.match(text):
+        return "no"
+    return "other"
+
+
+def _as_dict(obj) -> dict:
+    if obj is None:
+        return {}
+    if is_dataclass(obj):
+        return asdict(obj)
+    return obj if isinstance(obj, dict) else {}
+
+
+class _SafeBudget:
+    """Wraps the PromptBudget (M3). Falls back to plain assembly until M3's BudgetManager exists."""
+
+    def __init__(self, budget):
+        self.budget, self.last_report = budget, None
+
+    def build_prompt(self, parts: dict):
+        try:
+            msgs, report = self.budget.build_prompt(parts)
+        except (NotImplementedError, AttributeError):   # TODO[M3]: fallback disappears once budget.py is done
+            return simple_build(parts), None
+        self.last_report = report
+        return msgs, report
 
 
 class ConversationManager:
-    def __init__(self, llm, repo, registry, agent, memory, budget, verifier, telemetry, prompts):
-        self.__dict__.update(locals())
+    def __init__(self, llm, repo, registry, agent, memory, budget, verifier, telemetry, prompts,
+                 validator=None, baseline=None, use_baseline: bool = False, now_fn=None):
+        self.llm, self.repo, self.registry, self.agent = llm, repo, registry, agent
+        self.memory, self.verifier, self.telemetry, self.prompts = memory, verifier, telemetry, prompts
+        self.validator, self.baseline, self.use_baseline = validator, baseline, use_baseline
+        self.now_fn = now_fn or getattr(registry, "now_fn", config.now)    # one clock for tools and manager
+        self.pb = _SafeBudget(budget)
+        self._history: dict[str, list[dict]] = {}     # TODO[M3]: replace with ShortTermMemory strategies
+        self._turn_results: list[ToolResult] = []
 
-    def handle_turn(self, customer_id: str, session_id: str, user_text: str) -> dict:
-        """Returns {"reply": str, "budget_report": dict, "state": dict}.
+    # ================================================================== entry point
+    def handle_turn(self, customer_id: str, session_id: str, user_text: str, case_id: str | None = None) -> dict:
+        """Returns {"reply", "budget_report", "state", "route", "tool_results"}."""
+        t0 = time.perf_counter()
+        now = self.now_fn()
+        state = self._load_state(customer_id, session_id, now)
+        state.turn_no += 1
+        self.registry.log_ctx = {"session_id": session_id, "turn": state.turn_no, "case_id": case_id}
+        self.pb.last_report, self._turn_results = None, []
+        try:
+            reply, route = self._route(state, user_text, now)
+        except NotImplementedError:
+            reply, route = "Sorry - that part of ServiceMate isn't available yet, so I haven't done anything.", \
+                           "not_implemented"
+        except Exception as e:  # noqa: BLE001 - never pretend success
+            self.telemetry.log("turn_error", session_id=session_id, turn=state.turn_no, error=type(e).__name__)
+            reply, route = GENERIC_ERROR, "error"
 
-        Flow:
-        1. load state                                         (M3)
-        2. retrieve long-term memory                          (M3)
-        3. build prompt within 3000-token cap                 (M3, Task 6)
-        4. LLM -> TurnParse; validate; recover                (M2)
-        5. route: faq | clarify | refuse | memory cmd | confirm-pending | ReAct   (M1)
-        6. generate reply from tool results; verifier check   (M2/M4)
-        7. memory write: consent -> upsert / forget           (M3)
-        8. save state, log turn                               (M3/M4)
-        TODO: implement each step; ensure every LLM/tool call is logged.
-        """
-        raise NotImplementedError
+        self._history.setdefault(session_id, []).extend(
+            [{"role": "user", "content": user_text}, {"role": "assistant", "content": reply}])
+        state.last_tool_results = [asdict(r) for r in self._turn_results][-3:]
+        self._save_state(state, now)
+        report = _as_dict(self.pb.last_report)
+        if report:
+            self.telemetry.log("budget", session_id=session_id, turn=state.turn_no, case_id=case_id, **report)
+        self.telemetry.log("turn", session_id=session_id, turn=state.turn_no, case_id=case_id, route=route,
+                           intent=state.intent, stage=state.stage.value,
+                           latency_ms=int((time.perf_counter() - t0) * 1000),
+                           customer_pseudo=self.telemetry.pseudonym(customer_id)
+                           if hasattr(self.telemetry, "pseudonym") else None)
+        return {"reply": reply, "budget_report": report, "state": state.model_dump(mode="json"),
+                "route": route, "tool_results": [asdict(r) for r in self._turn_results]}
+
+    # ================================================================== routing
+    def _route(self, state: ConversationState, user_text: str, now) -> tuple[str, str]:
+        prefix = ""
+        decision = classify_confirmation(user_text)
+        if state.stage == Stage.AWAITING_CONFIRM and state.pending_action:
+            if decision == "yes":
+                return self._execute_pending(state, now, user_text), "confirm_yes"
+            if decision == "no":
+                self._withdraw(state, clear_slots=True)
+                return "Okay - I haven't made any change. Is there anything else I can help with?", "confirm_no"
+            self._withdraw(state, clear_slots=False)     # customer moved on: drop the pending change
+            prefix = "I've dropped the pending request - nothing was changed. "
+        elif decision in ("yes", "no"):
+            return "There's nothing waiting for your confirmation right now.", "no_pending"
+
+        memory = self._retrieve_memory(state.customer_id, user_text)
+        history = self._history.get(state.session_id, [])[-6:]          # TODO[M3]: strategy from 4(b)
+        parsed = self._parse(state, user_text, history, memory, now)
+        if parsed is None:
+            return prefix + "Sorry, I didn't quite get that. Could you rephrase it?", "parse_failed"
+
+        state.intent = parsed.intent
+        for k, v in parsed.slots.model_dump().items():
+            if v:
+                state.slots[k] = v                                  # known details are never asked twice
+        intent = parsed.intent
+
+        if intent == "out_of_scope":
+            return prefix + REFUSAL, "refuse"
+        if intent in ("confirm_yes", "confirm_no"):
+            return prefix + "There's nothing waiting for your confirmation right now.", "no_pending"
+        if intent in ("memory_query", "memory_update", "forget"):
+            return prefix + self._memory_turn(state, parsed, now), "memory"
+        if intent in ("faq", "chitchat"):
+            return prefix + self._direct_answer(state, user_text, history, memory), "direct"
+        if intent in AGENT_INTENTS:
+            self._resolve_appliance(state)
+            missing = [s for s in REQUIRED_SLOTS[intent] if not state.slots.get(s)]
+            if missing:
+                state.stage = Stage.COLLECTING
+                return prefix + self._ask_for(state, intent, missing), "clarify"
+            return prefix + self._run_agent(state, parsed, user_text, memory, history), "agent"
+        return prefix + "Sorry, I can't help with that. I can check warranties and manage technician visits.", "fallback"
+
+    # ================================================================== parse (M2 owns validation/recovery)
+    def _system_prompt(self) -> str:
+        text = self.prompts.get("system_v2") or self.prompts.get("system_v1") or ""
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()   # strip authoring comments
+        return text or "You are ServiceMate, an assistant for an appliance repair service desk."
+
+    def _parse(self, state, user_text, history, memory, now) -> TurnParse | None:
+        parts = {"system": self._system_prompt() + "\n\n" + PARSE_HINT.replace("{today}", now.date().isoformat()),
+                 "tools": [], "state": self._summary(state), "memory": memory, "history": history,
+                 "scratchpad": [], "user": user_text}
+        messages = self.pb.build_prompt(parts)[0]
+        error = ""
+        for _ in range(2):          # TODO[M2]: replace with recovery.recover() ladder
+            res = self.llm.chat(messages, temperature=0.0, json_mode=True, max_tokens=300, purpose="parse")
+            parsed, error = self._check(res.text, state.customer_id, now)
+            if parsed is not None:
+                return parsed
+            messages = messages + [{"role": "assistant", "content": res.text[:300]},
+                                   {"role": "user", "content": f"Invalid output ({error}). Reply with only the "
+                                                               "JSON object in the specified format."}]
+        self.telemetry.log("parse_failed", session_id=state.session_id, error=error[:120])
+        return None
+
+    def _check(self, raw: str, customer_id: str, now):
+        if self.validator is not None:                              # M2's validators (format + business rules)
+            parsed, errors = self.validator.parse_and_check(raw, customer_id, now)
+            return (parsed, "") if parsed is not None and not errors else (None, "; ".join(errors) or "invalid")
+        obj = parse_json_object(raw)
+        if obj is None:
+            return None, "not a JSON object"
+        try:
+            return TurnParse.model_validate(obj), ""
+        except Exception as e:  # noqa: BLE001
+            return None, str(e).splitlines()[0][:150]
+
+    # ================================================================== slot handling
+    def _resolve_appliance(self, state):
+        """'my washer' -> the customer's only washer; unknown values are dropped so we ask again."""
+        val = state.slots.get("appliance_id")
+        if not val or self.repo.get_appliance(state.customer_id, val):
+            return
+        same_type = [a for a in self.repo.list_appliances(state.customer_id) if a["type"].lower() == str(val).lower()]
+        if len(same_type) == 1:
+            state.slots["appliance_id"] = same_type[0]["appliance_id"]
+        else:
+            state.slots.pop("appliance_id", None)
+
+    def _ask_for(self, state, intent: str, missing: list[str]) -> str:
+        what = " and ".join(SLOT_LABELS[m] for m in missing)
+        text = f"To go ahead I still need {what}."
+        if "appliance_id" in missing:
+            res = self.registry.call("get_customer_appliances", {}, customer_id=state.customer_id)
+            self._turn_results.append(res)
+            if res.ok:
+                text += " Your registered appliances: " + "; ".join(
+                    f"{a['appliance_id']} ({a['brand']} {a['type']})" for a in res.data["appliances"]) + "."
+        return text
+
+    # ================================================================== agent run
+    def _run_agent(self, state, parsed, user_text, memory, history, note: str = "") -> str:
+        intents = [parsed.intent] + [i for i in getattr(parsed, "secondary_intents", [])
+                                     if i in AGENT_INTENTS and i != parsed.intent]
+        if len(intents) > 1 and not note:                           # remember the rest of a multi-ask request
+            state.slots["_followup"], state.slots["_followup_text"] = "+".join(intents[1:]), user_text
+        agent = self.baseline if (self.use_baseline and self.baseline) else self.agent
+        result = agent.run(state, SimpleNamespace(intent="+".join(intents)), self.pb, user_text=user_text,
+                           history=history, memory=memory, state_summary=self._summary(state) + note)
+        self._turn_results.extend(result.tool_results)
+
+        if result.status == "awaiting_confirmation":
+            tr = next(r for r in reversed(result.tool_results) if r.needs_confirmation)
+            pend = self.repo.get_pending(tr.pending_token, state.customer_id)
+            state.pending_action = PendingAction(tool=pend["tool"], args={}, token=tr.pending_token,
+                                                 expires_at=pend["expires_at"])
+            state.stage = Stage.AWAITING_CONFIRM
+            return tr.data["confirm_text"]                          # grounded text from the tool
+        if result.status == "done":
+            dup = next((r for r in result.tool_results if r.duplicate and r.data.get("done_text")), None)
+            reply = dup.data["done_text"] if dup else self._verify(result.final_text, result.tool_results)
+            state.stage = Stage.COLLECTING if reply.rstrip().endswith("?") else Stage.IDLE
+            if state.stage == Stage.IDLE:
+                self._clear_slots(state)
+            return reply
+        state.stage = Stage.IDLE                                    # failed / step limit: honest, nothing changed
+        if result.status == "step_limit":
+            return "I wasn't able to finish that - nothing was changed. Could you give me a bit more detail?"
+        return result.final_text or "I'm sorry - I couldn't complete that. Nothing was changed."
+
+    # ================================================================== confirmed execution
+    def _execute_pending(self, state, now, user_text: str) -> str:
+        p = state.pending_action
+        if p.tool == "memory_save":
+            for item in p.args.get("items", []):
+                self.memory.upsert(state.customer_id, item["key"], item["value"],
+                                   item.get("category", "preference"), consent=True)
+            state.pending_action, state.stage = None, Stage.IDLE
+            return "Okay, I've saved that."
+        res = self.registry.call(p.tool, {}, customer_id=state.customer_id, confirmed_token=p.token)
+        self._turn_results.append(res)
+        if res.error_code in TRANSIENT_CODES:        # outcome unknown: keep the pending action; retry is idempotent
+            return ("I couldn't complete that right now, and I can't be sure whether it went through. Reply "
+                    "'yes' to try again (it will not create a duplicate) or 'no' to leave it.")
+        state.pending_action, state.stage = None, Stage.IDLE
+        if not res.ok:
+            return f"I couldn't complete that: {res.error} No further change was made."
+        reply = res.data.get("done_text", "Done.")
+        follow, follow_text = state.slots.pop("_followup", None), state.slots.pop("_followup_text", "")
+        self._clear_slots(state)
+        if follow and not res.duplicate:             # second part of a multi-ask request (e.g. cancel -> rebook)
+            extra = self._run_agent(state, SimpleNamespace(intent=follow, secondary_intents=[]), follow_text,
+                                    [], self._history.get(state.session_id, [])[-6:],
+                                    note=f" Already completed: {reply} Now handle only the remaining part.")
+            reply += " " + extra
+        return reply
+
+    def _withdraw(self, state, clear_slots: bool):
+        p = state.pending_action
+        if p and p.tool != "memory_save":
+            self.repo.set_pending_status(p.token, "withdrawn")
+        state.pending_action, state.stage = None, Stage.IDLE
+        if clear_slots:
+            self._clear_slots(state)
+
+    @staticmethod
+    def _clear_slots(state):
+        state.slots = {k: v for k, v in state.slots.items() if k.startswith("_follow")}
+
+    # ================================================================== memory (M3 owns the store)
+    def _retrieve_memory(self, customer_id: str, query: str) -> list[dict]:
+        try:
+            return self.memory.retrieve(customer_id, query)
+        except NotImplementedError:                                 # TODO[M3]
+            return []
+
+    def _memory_turn(self, state, parsed, now) -> str:
+        cid = state.customer_id
+        if parsed.intent == "memory_query":
+            return self.memory.describe(cid)                        # straight from the store, no LLM guess
+        items = parsed.memory_candidates
+        if parsed.intent == "forget":
+            if not items:
+                return "Which saved detail would you like me to forget?"
+            for c in items:
+                self.memory.forget(cid, c.key)
+            return "Done - I've forgotten: " + ", ".join(c.key for c in items) + "."
+        if not items:                                               # memory_update: ask consent before saving
+            return "What would you like me to remember?"
+        state.pending_action = PendingAction(
+            tool="memory_save", args={"items": [c.model_dump() for c in items]}, token=f"mem-{state.turn_no}",
+            expires_at=(now + timedelta(minutes=15)).isoformat())
+        state.stage = Stage.AWAITING_CONFIRM
+        return "Shall I remember: " + "; ".join(f"{c.key} = {c.value}" for c in items) + "? (yes/no)"
+
+    # ================================================================== replies
+    def _direct_answer(self, state, user_text, history, memory) -> str:
+        system = (self._system_prompt() + "\nAnswer briefly and politely. You cannot book or change anything in "
+                  "this reply. Do not invent company policies, prices or availability; if unsure, say you don't "
+                  "have that information.")
+        parts = {"system": system, "tools": [], "state": self._summary(state), "memory": memory,
+                 "history": history, "scratchpad": [], "user": user_text}
+        res = self.llm.chat(self.pb.build_prompt(parts)[0], temperature=0.3, max_tokens=200, purpose="reply")
+        return self._verify(res.text, [])
+
+    def _verify(self, reply: str, tool_results: list[ToolResult]) -> str:
+        try:
+            ok, safe = self.verifier.check_reply(reply, tool_results)
+            return reply if ok else safe
+        except NotImplementedError:                                 # TODO[M4]: fallback disappears with verifier
+            grounded = any(r.ok and (r.duplicate or r.data.get("status") in ("booked", "cancelled"))
+                           for r in tool_results)
+            return reply if grounded or not CLAIM_RE.search(reply) else SAFE_CLAIM_REPLY
+
+    @staticmethod
+    def _summary(state) -> str:
+        known = {k: v for k, v in state.slots.items() if not k.startswith("_") and v}
+        pend = f"; pending={state.pending_action.tool}" if state.pending_action else ""
+        return f"stage={state.stage.value}; intent={state.intent}; known_details={json.dumps(known)}{pend}"
+
+    # ================================================================== persistence (TODO[M3]: use state.save/load)
+    def _load_state(self, customer_id: str, session_id: str, now) -> ConversationState:
+        row = self.repo.load_session(session_id, customer_id)
+        state = (ConversationState.model_validate_json(row["state_json"]) if row
+                 else ConversationState(customer_id=customer_id, session_id=session_id))
+        if state.pending_action and now > datetime.fromisoformat(state.pending_action.expires_at):
+            state.pending_action, state.stage = None, Stage.IDLE     # expired confirmation is void
+        return state
+
+    def _save_state(self, state, now):
+        self.repo.save_session(state.session_id, state.customer_id, state.model_dump_json(), state.turn_no,
+                               now.isoformat())
