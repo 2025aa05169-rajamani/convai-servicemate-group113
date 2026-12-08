@@ -1,31 +1,186 @@
-"""Own ReAct loop. Owner: M1."""
-from dataclasses import dataclass, field
+"""Own ReAct loop (think -> act -> observe -> repeat). Owner: M1.
+
+Stopping rules: final answer | awaiting customer confirmation | max steps | time budget | token budget |
+repeated identical call (twice) | 3 consecutive tool errors | infrastructure error (TIMEOUT/DB_ERROR) |
+2 unparseable model outputs.
+Error adaptation: a failed call yields an observation with a hint; repeating the identical (tool, args)
+is refused without being executed. The loop can only call read and propose_* tools; real changes are made
+by the manager after the customer confirms.
+Every step is checkpointed to `agent_runs`, so `resume(run_id)` continues after a restart (Task 3d).
+"""
+import json
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+
+from servicemate.agent.common import canonical, observation, parse_json_object, simple_build
+from servicemate.contracts import ToolResult
+from servicemate.tools.registry import TRANSIENT_CODES
+
+REACT_INSTRUCTIONS = (
+    "You are the planning module of ServiceMate, an appliance repair desk assistant. Solve the customer's "
+    "request by calling ONE tool at a time. Reply with exactly one JSON object and nothing else:\n"
+    '{"thought": "<short reasoning>", "action": "<tool name>", "args": {...}}\n'
+    "or, when you are finished or must ask the customer something:\n"
+    '{"final": "<message to the customer, based ONLY on tool observations>"}\n'
+    "Rules: use only the listed tools; never invent ids, dates, slots or results; changes (booking, "
+    "cancelling, rescheduling) happen only after the customer confirms, so use the propose_* tools and never "
+    "say something is booked/cancelled/rescheduled yourself; if a tool returns an error, do not repeat the same "
+    "call - change the arguments, use another tool, or tell the customer honestly; if a detail is missing, ask "
+    "for it in final."
+)
+HONEST_FAILURE = "I'm sorry - I couldn't complete that just now. Nothing was changed. Please try again shortly."
 
 
 @dataclass
 class AgentResult:
     status: str                 # done | awaiting_confirmation | failed | step_limit
     final_text: str = ""
-    tool_results: list = field(default_factory=list)
+    tool_results: list = field(default_factory=list)   # list[ToolResult]
     steps: int = 0
+    stop_reason: str = ""
+    pending_token: str | None = None
+    run_id: str = ""
+
+
+@dataclass
+class RunContext:
+    """Everything needed to continue a run after a restart (JSON-serialisable)."""
+    run_id: str
+    customer_id: str
+    session_id: str
+    intent: str
+    user_text: str
+    state_summary: str = ""
+    history: list = field(default_factory=list)
+    memory: list = field(default_factory=list)
+    scratchpad: list = field(default_factory=list)
+    seen: list = field(default_factory=list)
+    tool_results: list = field(default_factory=list)   # list[dict] (ToolResult as dict)
+    step: int = 0
+    consecutive_errors: int = 0
+    repeats: int = 0
+    parse_failures: int = 0
+    tokens: int = 0
+    final_text: str = ""
+    stop_reason: str = ""
+    pending_token: str | None = None
 
 
 class ReActAgent:
-    def __init__(self, llm, registry, telemetry, max_steps: int = 6):
-        self.llm, self.registry, self.telemetry, self.max_steps = llm, registry, telemetry, max_steps
+    def __init__(self, llm, registry, telemetry, max_steps: int = 6, max_seconds: float = 90.0,
+                 max_tokens_total: int = 12000):
+        self.llm, self.registry, self.telemetry = llm, registry, telemetry
+        self.max_steps, self.max_seconds, self.max_tokens_total = max_steps, max_seconds, max_tokens_total
 
-    def run(self, state, parsed_turn, prompt_builder) -> AgentResult:
-        """think -> act -> observe loop.
+    # ------------------------------------------------------------------ public API
+    def run(self, state, parsed_turn, prompt_builder=None, *, user_text: str = "", history: list | None = None,
+            memory: list | None = None, state_summary: str = "") -> AgentResult:
+        ctx = RunContext(run_id=uuid.uuid4().hex[:10], customer_id=state.customer_id, session_id=state.session_id,
+                         intent=getattr(parsed_turn, "intent", "") or "", user_text=user_text,
+                         state_summary=state_summary, history=list(history or []), memory=list(memory or []))
+        self._checkpoint(ctx, "running")
+        return self._loop(ctx, prompt_builder)
 
-        TODO[M1]: LLM emits JSON {"thought","action","args"} or {"final": ...}.
-        TODO[M1]: stopping rules: final answer, max_steps, repeated (tool,args), token/time budget,
-                  mutating action -> pause with state.stage = AWAITING_CONFIRM.
-        TODO[M1]: on error observation add hint ("tool X failed with E; choose a different action or ask user"),
-                  never re-issue identical call.
-        TODO[M1]: checkpoint each step to agent_runs; resume(run_id) after restart (Task 3d).
-        TODO[M3]: use prompt_builder (BudgetManager) each step so the 3000-token cap holds.
-        """
-        raise NotImplementedError
+    def resume(self, run_id: str, prompt_builder=None) -> AgentResult:
+        """Continue an interrupted run from its last checkpoint (new process, same database)."""
+        row = self.registry.repo.load_agent_run(run_id)
+        if not row:
+            return AgentResult("failed", HONEST_FAILURE, stop_reason="NO_CHECKPOINT", run_id=run_id)
+        ctx = RunContext(**json.loads(row["scratchpad_json"]))
+        self.telemetry.log("react_resume", run_id=run_id, step=ctx.step, status=row["status"])
+        if row["status"] == "running":
+            return self._loop(ctx, prompt_builder)
+        return self._result(ctx, row["status"])
 
-    def resume(self, run_id: str) -> AgentResult:
-        raise NotImplementedError
+    # ------------------------------------------------------------------ loop
+    def _loop(self, ctx: RunContext, prompt_builder) -> AgentResult:
+        t0 = time.monotonic()
+        while ctx.step < self.max_steps:
+            if time.monotonic() - t0 > self.max_seconds:
+                return self._stop(ctx, "step_limit", "time_budget")
+            if ctx.tokens > self.max_tokens_total:
+                return self._stop(ctx, "step_limit", "token_budget")
+
+            parts = {"system": REACT_INSTRUCTIONS, "tools": self.registry.schemas_for(ctx.intent),
+                     "state": ctx.state_summary, "memory": ctx.memory, "history": ctx.history,
+                     "scratchpad": ctx.scratchpad, "user": ctx.user_text}
+            messages = prompt_builder.build_prompt(parts)[0] if prompt_builder else simple_build(parts)
+            res = self.llm.chat(messages, temperature=0.0, json_mode=True, max_tokens=300, purpose="react")
+            ctx.tokens += res.tokens_in + res.tokens_out
+            action = parse_json_object(res.text)
+            ctx.step += 1
+
+            if action is None or ("final" not in action and "action" not in action):
+                ctx.parse_failures += 1
+                self._log_step(ctx, "bad_output", res)
+                if ctx.parse_failures >= 2:
+                    return self._stop(ctx, "failed", "BAD_MODEL_OUTPUT", HONEST_FAILURE)
+                ctx.scratchpad += [{"role": "assistant", "content": res.text[:300]},
+                                   {"role": "user", "content": "Observation: your reply was not a valid JSON "
+                                    "object. Reply with one JSON object in the specified format."}]
+                self._checkpoint(ctx, "running")
+                continue
+
+            if "final" in action:
+                ctx.final_text = str(action["final"])
+                self._log_step(ctx, "final", res)
+                self._checkpoint(ctx, "done")
+                return self._result(ctx, "done")
+
+            tool, args = str(action.get("action", "")), action.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
+            key = canonical(tool, args)
+            t = self.registry.tools.get(tool)
+            if key in ctx.seen:                               # never re-issue an identical call
+                ctx.repeats += 1
+                result = ToolResult(ok=False, error_code="REPEATED_CALL",
+                                    error="You already made this exact call. Use its earlier result or change plan.")
+                if ctx.repeats >= 2:
+                    self._log_step(ctx, tool, res, "repeated_call")
+                    return self._stop(ctx, "failed", "REPEATED_CALL", HONEST_FAILURE)
+            elif t is None or t.mutating:                     # the model may not call write tools at all
+                result = ToolResult(ok=False, error_code="UNKNOWN_TOOL" if t is None else "WRITE_NOT_ALLOWED",
+                                    error=f"'{tool}' is not an available tool. Use the listed tools.")
+            else:
+                result = self.registry.call(tool, args, customer_id=ctx.customer_id)
+                ctx.seen.append(key)
+
+            ctx.tool_results.append(asdict(result))
+            ctx.scratchpad += [{"role": "assistant", "content": json.dumps(
+                                   {"thought": str(action.get("thought", ""))[:200], "action": tool, "args": args})},
+                               {"role": "user", "content": "Observation: " + observation(result)}]
+            self._log_step(ctx, tool, res, "ok" if result.ok else result.error_code)
+
+            if result.needs_confirmation:                     # a change is proposed: pause for the customer
+                ctx.pending_token = result.pending_token
+                self._checkpoint(ctx, "awaiting_confirmation")
+                return self._result(ctx, "awaiting_confirmation")
+            if result.error_code in TRANSIENT_CODES:          # infrastructure down: stop, be honest
+                return self._stop(ctx, "failed", result.error_code, HONEST_FAILURE)
+            ctx.consecutive_errors = 0 if result.ok else ctx.consecutive_errors + 1
+            if ctx.consecutive_errors >= 3:
+                return self._stop(ctx, "failed", "TOO_MANY_ERRORS", HONEST_FAILURE)
+            self._checkpoint(ctx, "running")
+        return self._stop(ctx, "step_limit", "max_steps")
+
+    # ------------------------------------------------------------------ helpers
+    def _stop(self, ctx: RunContext, status: str, reason: str, text: str = "") -> AgentResult:
+        ctx.stop_reason, ctx.final_text = reason, text or ctx.final_text
+        self._checkpoint(ctx, status)
+        self.telemetry.log("react_stop", run_id=ctx.run_id, status=status, reason=reason, steps=ctx.step,
+                           tokens=ctx.tokens)
+        return self._result(ctx, status)
+
+    def _result(self, ctx: RunContext, status: str) -> AgentResult:
+        return AgentResult(status=status, final_text=ctx.final_text,
+                           tool_results=[ToolResult(**d) for d in ctx.tool_results], steps=ctx.step,
+                           stop_reason=ctx.stop_reason, pending_token=ctx.pending_token, run_id=ctx.run_id)
+
+    def _checkpoint(self, ctx: RunContext, status: str):
+        self.registry.repo.save_agent_step(ctx.run_id, ctx.step, json.dumps(asdict(ctx)), status)
+
+    def _log_step(self, ctx: RunContext, action: str, res, outcome: str = ""):
+        self.telemetry.log("react_step", run_id=ctx.run_id, step=ctx.step, action=action, outcome=outcome,
+                           tokens_in=res.tokens_in, tokens_out=res.tokens_out, session_id=ctx.session_id)
