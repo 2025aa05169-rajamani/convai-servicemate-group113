@@ -1,0 +1,115 @@
+"""Owner: M1. ReAct loop, baseline, checkpoint/resume - all with a scripted fake LLM (no GPU)."""
+import json
+from types import SimpleNamespace
+
+from servicemate.agent.baseline import PlanExecuteBaseline
+from servicemate.agent.react import ReActAgent
+from servicemate.fakes import FakeLLM
+
+STATE = SimpleNamespace(customer_id="C-1001", session_id="S-test")
+PARSED = SimpleNamespace(intent="book_visit")
+
+
+def act(tool, **args):
+    return json.dumps({"thought": "next step", "action": tool, "args": args})
+
+
+AVAIL = act("check_availability", date="2026-12-10", time_window="morning", appliance_type="washer")
+PROPOSE = act("propose_booking", appliance_id="A-1001", slot_id="SL-001")
+
+
+def tool_calls(log, tool):
+    return [e for e in log.events if e["event"] == "tool_call" and e["tool"] == tool]
+
+
+def test_multi_step_dependent_calls_pause_for_confirmation(registry, log, repo):
+    agent = ReActAgent(FakeLLM([AVAIL, PROPOSE]), registry, log)
+    r = agent.run(STATE, PARSED, None, user_text="book my washer on 10 Dec morning")
+    assert r.status == "awaiting_confirmation" and r.steps == 2 and r.pending_token
+    assert [t.ok for t in r.tool_results] == [True, True]
+    assert repo.get_slot("SL-001")["booked"] == 0            # the loop never changes data itself
+
+
+def test_error_adapts_and_identical_call_is_not_repeated(registry, log):
+    no_slots = act("check_availability", date="2026-12-20")
+    llm = FakeLLM([no_slots, no_slots, AVAIL, json.dumps({"final": "SL-001 is free on 10 Dec morning."})])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "done"
+    assert [t.error_code for t in r.tool_results] == ["NO_SLOTS", "REPEATED_CALL", None]
+    assert len(tool_calls(log, "check_availability")) == 2   # the repeat was blocked before execution
+
+
+def test_model_cannot_call_write_tools(registry, log, repo):
+    llm = FakeLLM([act("book_visit"), json.dumps({"final": "I need your confirmation first."})])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.tool_results[0].error_code == "WRITE_NOT_ALLOWED"
+    assert len(repo._all("SELECT * FROM visits")) == 2
+
+
+def test_infrastructure_error_stops_honestly(registry, log):
+    registry.inject_failure("check_availability", "TIMEOUT")
+    r = ReActAgent(FakeLLM([AVAIL]), registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "failed" and r.stop_reason == "TIMEOUT" and "Nothing was changed" in r.final_text
+
+
+def test_step_limit(registry, log):
+    llm = FakeLLM([act("get_customer_appliances"), act("check_warranty", appliance_id="A-1001"),
+                   act("check_warranty", appliance_id="A-1002")])
+    r = ReActAgent(llm, registry, log, max_steps=2).run(STATE, PARSED, None, user_text="x")
+    assert r.status == "step_limit" and r.stop_reason == "max_steps" and r.steps == 2
+
+
+def test_garbage_output_twice_fails_cleanly(registry, log):
+    r = ReActAgent(FakeLLM(["not json at all"]), registry, log).run(STATE, PARSED, None, user_text="x")
+    assert r.status == "failed" and r.stop_reason == "BAD_MODEL_OUTPUT"
+
+
+class CrashLLM(FakeLLM):
+    """Simulates the process dying during the 2nd model call."""
+    def chat(self, messages, **kw):
+        if self.i >= 1:
+            raise RuntimeError("process killed")
+        return super().chat(messages, **kw)
+
+
+def test_interrupted_run_resumes_from_checkpoint(registry, log, repo):
+    try:
+        ReActAgent(CrashLLM([AVAIL]), registry, log).run(STATE, PARSED, None, user_text="book my washer")
+        raise AssertionError("expected the simulated crash")
+    except RuntimeError:
+        pass
+    run_id = repo._one("SELECT run_id FROM agent_runs ORDER BY rowid DESC LIMIT 1")["run_id"]
+    assert repo.load_agent_run(run_id)["status"] == "running"
+
+    # "restart": brand-new agent object, same database
+    r = ReActAgent(FakeLLM([PROPOSE]), registry, log).resume(run_id)
+    assert r.status == "awaiting_confirmation" and r.steps == 2
+    assert [t.ok for t in r.tool_results] == [True, True]      # step 1 result was restored, not re-executed
+    assert len(tool_calls(log, "check_availability")) == 1
+    again = ReActAgent(FakeLLM([]), registry, log).resume(run_id)     # finished runs are not re-run
+    assert again.status == "awaiting_confirmation" and again.pending_token == r.pending_token
+
+
+def test_resume_unknown_run_fails_honestly(registry, log):
+    r = ReActAgent(FakeLLM([]), registry, log).resume("nope")
+    assert r.status == "failed" and r.stop_reason == "NO_CHECKPOINT"
+
+
+# ------------------------------------------------------------------ baseline
+def test_baseline_executes_plan_with_references(registry, log):
+    plan = json.dumps({"plan": [
+        {"tool": "check_availability", "args": {"date": "2026-12-10", "time_window": "morning",
+                                                  "appliance_type": "washer"}},
+        {"tool": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "$1.slots.0.slot_id"}}]})
+    r = PlanExecuteBaseline(FakeLLM([plan]), registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "awaiting_confirmation" and r.pending_token
+
+
+def test_baseline_cannot_replan_after_an_error(registry, log):
+    plan = json.dumps({"plan": [
+        {"tool": "check_availability", "args": {"date": "2026-12-20"}},
+        {"tool": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "$1.slots.0.slot_id"}}]})
+    r = PlanExecuteBaseline(FakeLLM([plan, "Sorry, nothing is free."]), registry, log).run(
+        STATE, PARSED, None, user_text="book")
+    assert [t.error_code for t in r.tool_results] == ["NO_SLOTS", "BAD_REFERENCE"]   # blind: no new plan
+    assert r.status == "done" and not r.pending_token
