@@ -22,6 +22,12 @@ model cannot claim it at all. That stops it inventing "it hasn't been repaired b
 
 Pending proposals (needs_confirmation) never support a claim: nothing has changed yet.
 
+On a question turn (write=False, e.g. "when is my visit?") a saved visit event in memory also
+supports a booked / cancelled / rescheduled claim. The system writes those events itself after a
+successful booking, cancellation or reschedule ("V-3007 booked for A-2001 on 2026-12-14 (morning)"),
+one per visit, overwritten on every change, so they hold the visit's last known status. A turn that
+asks for a change (write=True) still needs this turn's tool result, so a false success stays blocked.
+
 The replacement reply gives tool failures in plain words (validator messages and internal error names
 are never shown to the customer). It says "no change has been made" only when the turn asked for a
 change; a blocked answer to a question says the details could not be checked instead.
@@ -129,7 +135,26 @@ def _history_supported(claim: dict, done: list[ToolResult], memory: list[dict]) 
     return False
 
 
-def is_supported(claim: dict, tool_results: list[ToolResult], memory: list[dict] | None = None) -> bool:
+_EVENT = re.compile(r"^(V-\d{3,})\s+(\w+)\b")
+_EVENT_WHEN = re.compile(r"\bon (20\d\d-\d\d-\d\d)(?: \((\w*)\))?")
+
+
+def _memory_visits(memory: list[dict]) -> list[dict]:
+    """Saved visit events as {visit_id, status, date}, from the text the manager writes for them."""
+    out = []
+    for m in memory:
+        if m.get("category") != "event":
+            continue
+        text = str(m.get("value") or "")
+        if (hit := _EVENT.match(text)):
+            when = _EVENT_WHEN.search(text)
+            out.append({"visit_id": hit[1].upper(), "status": hit[2].lower(),
+                        "date": when[1] if when else None, "time_window": when[2] if when else None})
+    return out
+
+
+def is_supported(claim: dict, tool_results: list[ToolResult], memory: list[dict] | None = None,
+                 write: bool = True) -> bool:
     done = [r for r in tool_results if r.ok and not r.needs_confirmation]
     kind = claim["kind"]
     if kind in ("repaired_before", "never_repaired"):
@@ -143,6 +168,8 @@ def is_supported(claim: dict, tool_results: list[ToolResult], memory: list[dict]
             return True
         if kind == "booked" and r.duplicate and r.data.get("visit_id") and _matches(claim, r.data):
             return True                     # idempotent repeat: "already booked" is the truth
+    if not write:                           # a question: the saved visit record may answer it
+        return any(v["status"] == status and _matches(claim, v) for v in _memory_visits(list(memory or [])))
     return False
 
 
@@ -160,12 +187,20 @@ def plain_error(r: ToolResult) -> str | None:
     return (r.error or "").strip().rstrip(".") or None
 
 
-def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupported=()) -> str:
+def _visit_line(d: dict) -> str:
+    when = f" on {d['date']} ({d.get('time_window') or ''})" if d.get("date") else ""
+    return f"Visit {d['visit_id']} is {d['status']}{when}.".replace(" ()", "")
+
+
+def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupported=(),
+                   remembered=()) -> str:
     """What really happened, stated only from tool results.
 
     write: the customer asked for a change (book / cancel / reschedule). Only then does the reply say
     that nothing was changed; a blocked answer to a question says the details could not be checked.
     unsupported: the blocked claims; a blocked repair-history claim adds HISTORY_UNCHECKED.
+    remembered: saved visit events that backed a claim on a question turn; they are restated, so the
+    true part of a blocked reply is kept even when no tool reported it this turn.
     The agent's own malformed calls (bad arguments, unknown tool) are not mentioned when the reply has
     facts to give: the agent recovered, and the customer gains nothing from hearing about it."""
     parts, errors, internal = [], [], []
@@ -181,8 +216,9 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupp
         elif "in_warranty" in d and d.get("note"):
             parts.append(f"{d.get('appliance_id', 'Your appliance')}: {d['note']}")
         elif d.get("visit_id") and d.get("status") and not r.needs_confirmation:
-            when = f" on {d['date']} ({d.get('time_window', '')})" if d.get("date") else ""
-            parts.append(f"Visit {d['visit_id']} is {d['status']}{when}.")
+            parts.append(_visit_line(d))
+    told = {r.data.get("visit_id") for r in tool_results if r.ok}
+    parts += [_visit_line(v) for v in remembered if v["visit_id"] not in told]
     changed = any(r.ok and not r.needs_confirmation and not r.duplicate and _is_change(r.data)
                   for r in tool_results)
     facts = bool(parts)
@@ -209,13 +245,19 @@ class Verifier:
         memory: the long-term memory rows the model saw this turn (saved events support repair history)."""
         tool_results = list(tool_results or [])
         claims = extract_claims(reply)
-        unsupported = [c for c in claims if not is_supported(c, tool_results, memory)]
+        unsupported = [c for c in claims if not is_supported(c, tool_results, memory, write)]
         ok = not unsupported
         if self.telemetry is not None:
             self.telemetry.log("verify", passed=ok, claims=len(claims), enforced=enforced, write=write,
                                claim_kinds=[c["kind"] for c in claims],
                                unsupported=[_label(c) for c in unsupported], **log_fields)
-        return ok, reply if ok else grounded_reply(tool_results, write=write, unsupported=unsupported)
+        if ok:
+            return ok, reply
+        remembered = [] if write else [
+            v for v in _memory_visits(list(memory or []))
+            if any(c not in unsupported and c["kind"] in _NEEDS_STATUS and v["status"] == _NEEDS_STATUS[c["kind"]]
+                   and _matches(c, v) for c in claims)]
+        return ok, grounded_reply(tool_results, write=write, unsupported=unsupported, remembered=remembered)
 
 
 def _label(claim: dict) -> str:
