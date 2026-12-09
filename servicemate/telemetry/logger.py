@@ -46,6 +46,7 @@ EVENT_SCHEMA: dict[str, tuple[str, ...]] = {
     "turn": ("case_id", "session_id", "turn"),
     "case_result": ("case_id", "passed", "checks"),
     "run_end": ("cases", "passed"),                           # eval/run_eval.py summary
+    "model_load": ("model", "latency_ms"),                    # cold start, kept out of turn latency
     "parse_run": ("model", "prompt_version", "method"),      # M2's parse benchmark
     "parse_case": ("case_id",),
     # M1's ReAct loop (agent/react.py); agent_run_id is the checkpoint id, run_id stays the eval run

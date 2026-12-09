@@ -148,3 +148,15 @@ def test_restart_and_returning_customer_sessions_run_in_new_processes(tmp_path, 
     assert dates == {"RC-C1001-S1": "2026-12-01", "RC-C1001-S2": "2026-12-05", "RC-C1001-S3": "2026-12-12"}
     turns = [e for e in read_events(out["log_path"], "turn") if e["case_id"] == "RC-04"]
     assert turns and turns[0]["session_id"] == "RC-C1001-S2"
+
+
+def test_model_is_warmed_up_before_the_first_timed_turn(tmp_path, script_path, monkeypatch):
+    """A worker loads the model before timing turns, so a cold start isn't counted as turn latency."""
+    order = []
+    real_chat = R.ScriptedLLM.chat
+    monkeypatch.setattr(R.ScriptedLLM, "warmup", lambda self, embed=False: order.append(("warmup", embed)),
+                        raising=False)
+    monkeypatch.setattr(R.ScriptedLLM, "chat", lambda self, *a, **kw: order.append("chat") or real_chat(
+        self, *a, **kw))
+    run(tmp_path, script_path, ["OS-01"])
+    assert order[0] == ("warmup", False) and "chat" in order

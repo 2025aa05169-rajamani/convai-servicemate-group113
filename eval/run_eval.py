@@ -224,6 +224,9 @@ def run_segment(plan: TestPlan, spec: dict, opts: Options, llm=None, telemetry=N
         return out
     mgr._parse = recording_parse
 
+    if hasattr(llm, "warmup"):       # load now: a cold start is not part of any turn's latency (Task 5a)
+        llm.warmup(embed=opts.memory == "embedding")
+
     cases, results = plan.by_id(), {}
     try:
         for item in spec["items"]:

@@ -134,6 +134,26 @@ class LLMClient:
                            original_latency_ms=original_latency_ms,
                            **({"case_id": case_id} if case_id else {}))   # else keep the harness context
 
+    def warmup(self, embed: bool = False) -> int | None:
+        """Load the model (and the embedder, for embedding memory) before any turn is timed.
+
+        Loading happens once per process, and every returning-customer session of the eval runs in a fresh
+        process; loaded lazily, the load time would land in the first turn's latency (Task 5a). Logs
+        event=model_load and returns its ms, or None when everything was already loaded."""
+        need_model = self.cfg["name"] not in _LOADED
+        need_embed = embed and self._embedder is None
+        if not (need_model or need_embed):
+            return None
+        t0 = time.perf_counter()
+        if need_model:
+            _load(self.model_key)
+        if need_embed:
+            self.embed(["warmup"])
+        ms = int((time.perf_counter() - t0) * 1000)
+        self.telemetry.log("model_load", model=self.model_key, latency_ms=ms, weights=need_model,
+                           embedder=need_embed)
+        return ms
+
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Local sentence-transformers embedding (Task 4c-B), normalised vectors."""
         if self._embedder is None:
