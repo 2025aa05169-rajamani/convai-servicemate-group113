@@ -4,6 +4,7 @@ Both strategies read and trim `state.history`, which is saved with the conversat
 Key details (appliance, date, time window, visit id) are also kept in `state.slots`, so they
 survive even when a strategy drops the turn where they were said.
 """
+from servicemate.llm.gen_settings import gen_kwargs
 
 SUMMARY_PROMPT = ("Summarise this customer-service conversation in at most 60 words. Keep appliance ids, visit "
                   "ids, dates, time windows, the customer's request and any decision. Do not add anything new.")
@@ -43,7 +44,7 @@ class RollingSummary:
             text = f"Summary so far: {old_summary}\n{text}"
         try:
             res = self.llm.chat([{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": text}],
-                                temperature=0.0, max_tokens=120, purpose="summary")
+                                **gen_kwargs("summary"))
             return res.text.strip()
         except Exception:  # noqa: BLE001 - a summary must never break the turn
             users = [m["content"] for m in messages if m["role"] == "user"]

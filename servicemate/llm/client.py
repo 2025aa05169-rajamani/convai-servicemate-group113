@@ -81,7 +81,7 @@ class LLMClient:
         """Generate a reply and log it (event=llm_call) with exact token counts.
 
         Only deterministic calls (temperature == 0) are cached/replayed; hits are logged cache_hit=true.
-        TODO[M2]: per-purpose generation settings (parse=0, reply=0.3, ...) from experiments.
+        Callers take temperature / max_tokens / json_mode per purpose from llm/gen_settings.py (M2).
         """
         path = self._cache_path(messages, temperature, json_mode, max_tokens)
         cacheable = use_cache and temperature == 0
