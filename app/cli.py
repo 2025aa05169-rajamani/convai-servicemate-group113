@@ -79,8 +79,8 @@ def build_manager(model_key: str):
     llm = LLMClient(model_key, telemetry)
     registry = ToolRegistry(repo, telemetry)
     agent = ReActAgent(llm, registry, telemetry, config.MAX_REACT_STEPS)
-    memory = LongTermMemory(repo, llm)
-    budget = BudgetManager(config.CONTEXT_LIMIT, config.REPLY_RESERVE)
+    memory = LongTermMemory(repo, llm, telemetry=telemetry)
+    budget = BudgetManager(config.CONTEXT_LIMIT, config.REPLY_RESERVE, model_key=model_key)
     prompts = {}
     prompt_dir = os.path.join(os.path.dirname(config.__file__), "prompts")
     for name in ("system_v1", "system_v2"):
@@ -90,7 +90,7 @@ def build_manager(model_key: str):
                 prompts[name] = f.read()
     mgr = ConversationManager(
         llm=llm, repo=repo, registry=registry, agent=agent, memory=memory,
-        budget=budget, verifier=Verifier(), telemetry=telemetry, prompts=prompts,
+        budget=budget, verifier=Verifier(telemetry), telemetry=telemetry, prompts=prompts,
         baseline=PlanExecuteBaseline(llm, registry, telemetry, config.MAX_REACT_STEPS),
         validator=TurnValidator(repo),                   # M2: format + business-rule checks, recovery ladder
     )

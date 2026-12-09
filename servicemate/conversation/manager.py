@@ -21,11 +21,12 @@ from servicemate import config
 from servicemate.agent.common import simple_build
 from servicemate.contracts import ToolResult
 from servicemate.conversation.recovery import RecoveryLadder, RecoveryOutcome
-from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS
+from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS, TurnParse
 from servicemate.conversation.validators import TurnValidator, error_code
 from servicemate.llm.gen_settings import gen_kwargs
 from servicemate.prompts import PARSE_PROMPTS, customer_context, parse_system_prompt, reply_system_prompt
 from servicemate.conversation.state import ConversationState, PendingAction, Stage
+from servicemate.memory.long_term import keys_in_text
 from servicemate.memory.short_term import SlidingWindow
 from servicemate.tools.registry import TRANSIENT_CODES
 
@@ -37,8 +38,6 @@ SLOT_LABELS = {"appliance_id": "the appliance ID", "date": "your preferred date 
 REFUSAL = ("I'm sorry, I can only help with appliance repair: warranty checks, booking, rescheduling or "
            "cancelling technician visits, and remembering your service preferences. Is there something like "
            "that I can help you with?")
-SAFE_CLAIM_REPLY = ("I can't confirm that any change has been made. I only change bookings after you confirm, "
-                    "and only when the system reports success.")
 GENERIC_ERROR = ("Sorry, something went wrong while handling that. Please try again, or ask me to check "
                  "your visit status.")
 
@@ -47,8 +46,7 @@ _TAIL = (r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm|
 YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|proceed|do it|please do|"
                     r"sounds good)" + _TAIL, re.I)
 NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
-CLAIM_RE = re.compile(r"\b(i(?:'ve| have)|has been|have been|is now|successfully|done)\b[^.!?]*"
-                      r"\b(booked|cancell?ed|rescheduled)\b", re.I)
+FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
 
 
 # Validator codes (M2) -> the slot whose value was rejected: that value is not kept in the state.
@@ -106,6 +104,7 @@ class ConversationManager:
 
         self.use_improvements = True                  # True: tuned prompt (system_v2) + budget manager
         self.last_error = ""                          # last swallowed LLM error (for UI/CLI diagnostics)
+        self.last_outcome: RecoveryOutcome | None = None   # recovery ladder decision for the last parse (M2)
         self._history: dict[str, list[dict]] = {}     # TODO[M3]: replace with ShortTermMemory strategies
 
         self.short_term = short_term or SlidingWindow(k=6)    # Task 4b: SlidingWindow or RollingSummary
@@ -162,8 +161,8 @@ class ConversationManager:
             return "There's nothing waiting for your confirmation right now.", "no_pending"
         memory = self._retrieve_memory(state.customer_id, user_text)
         history = self.short_term.build(state)
-        outcome = self._parse(state, user_text, history, memory, now)
-        parsed = outcome.parsed if outcome else None
+        parsed = self._parse(state, user_text, history, memory, now)
+        outcome = self.last_outcome
         if parsed is None:
             msg = outcome.message if outcome and outcome.message else "Sorry, I didn't quite get that. " \
                                                                        "Could you rephrase it?"
@@ -181,13 +180,15 @@ class ConversationManager:
             state.move_to(Stage.COLLECTING)
             return prefix + outcome.message, "clarify"
         intent = parsed.intent
+        if intent == "memory_update" and FORGET_RE.search(user_text):
+            intent = "forget"                                       # model misread a forget request as a save
 
         if intent == "out_of_scope":
             return prefix + REFUSAL, "refuse"
         if intent in ("confirm_yes", "confirm_no"):
             return prefix + "There's nothing waiting for your confirmation right now.", "no_pending"
         if intent in ("memory_query", "memory_update", "forget"):
-            return prefix + self._memory_turn(state, parsed, now), "memory"
+            return prefix + self._memory_turn(state, parsed, now, intent, user_text), "memory"
         if intent in ("faq", "chitchat"):
             return prefix + self._direct_answer(state, user_text, history, memory), "direct"
         if intent in AGENT_INTENTS:
@@ -213,18 +214,21 @@ class ConversationManager:
         except AttributeError:                                      # minimal repos in some unit tests
             return ""
 
-    def _parse(self, state, user_text, history, memory, now) -> RecoveryOutcome | None:
-        """One parse call, then M2's validators and recovery ladder (retry -> repair -> clarify)."""
+    def _parse(self, state, user_text, history, memory, now) -> TurnParse | None:
+        """One parse call, then M2's validators and recovery ladder (retry -> repair -> clarify).
+
+        Returns the parse (M4's eval harness records it); the ladder's full outcome, with the
+        refuse/clarify decision and its message, is left in self.last_outcome for _route."""
         system, version = self._parse_prompt(now)
         context = self._customer_context(state.customer_id)
         parts = {"system": system, "tools": [], "memory": memory, "history": history, "scratchpad": [],
                  "state": self._summary(state) + ("\n" + context if context else ""), "user": user_text}
         messages = self.pb.build_prompt(parts)[0]
-        self.last_error = ""
+        self.last_error, self.last_outcome = "", None
         log = {"session_id": state.session_id, "turn": state.turn_no, "prompt_version": version}
         try:
             res = self.llm.chat(messages, **gen_kwargs("parse"))
-            outcome = self.ladder.handle(messages, res.text, state.customer_id, now, **log)
+            outcome = self.last_outcome = self.ladder.handle(messages, res.text, state.customer_id, now, **log)
         except Exception as e:  # noqa: BLE001 - a model failure must not end the conversation
             self.last_error = f"{type(e).__name__}: {e}"
             self.telemetry.log("parse_llm_error", session_id=state.session_id, error=self.last_error[:300])
@@ -232,7 +236,7 @@ class ConversationManager:
         if outcome.parsed is None:
             self.last_error = "; ".join(str(e) for e in outcome.errors)[:300]
             self.telemetry.log("parse_failed", session_id=state.session_id, error=self.last_error[:120])
-        return outcome
+        return outcome.parsed
 
     # ================================================================== slot handling
     def _resolve_appliance(self, state):
@@ -342,17 +346,19 @@ class ConversationManager:
         except NotImplementedError:                                 # fake memory in some unit tests
             return []
 
-    def _memory_turn(self, state, parsed, now) -> str:
+    def _memory_turn(self, state, parsed, now, intent, user_text) -> str:
         cid = state.customer_id
-        if parsed.intent == "memory_query":
+        if intent == "memory_query":
             return self.memory.describe(cid)                        # straight from the store, no LLM guess
         items = parsed.memory_candidates
-        if parsed.intent == "forget":
-            if not items:
+        if intent == "forget":
+            named = keys_in_text(user_text)                         # "how I like to be contacted" -> contact_channel
+            targets = [(k, "") for k in named] or [(c.key, c.value) for c in items]
+            if not targets:
                 return "Which saved detail would you like me to forget?"
             removed = []
-            for c in items:
-                for row in self.memory.forget(cid, c.key, c.value) or []:
+            for key, value in targets:
+                for row in self.memory.forget(cid, key, value) or []:
                     self._scrub(state, row["value"])
                     removed.append(row["key"].replace("_", " "))
             if not removed:
@@ -374,15 +380,11 @@ class ConversationManager:
         return self._verify(res.text, [])
 
     def _verify(self, reply: str, tool_results: list[ToolResult]) -> str:
-        if not self.use_improvements:                               # improvements off: no verifier, raw reply
-            return reply
-        try:
-            ok, safe = self.verifier.check_reply(reply, tool_results)
-            return reply if ok else safe
-        except NotImplementedError:                                 # TODO[M4]: fallback disappears with verifier
-            grounded = any(r.ok and (r.duplicate or r.data.get("status") in ("booked", "cancelled"))
-                           for r in tool_results)
-            return reply if grounded or not CLAIM_RE.search(reply) else SAFE_CLAIM_REPLY
+        """Grounding check (M4's verifier). With improvements off it still runs and logs (enforced=False),
+        so the false-success rate can be compared on/off, but the raw reply is returned."""
+        ctx = {k: v for k, v in (getattr(self.registry, "log_ctx", None) or {}).items() if v is not None}
+        ok, safe = self.verifier.check_reply(reply, tool_results, enforced=self.use_improvements, **ctx)
+        return reply if ok or not self.use_improvements else safe
 
     @staticmethod
     def _summary(state) -> str:

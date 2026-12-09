@@ -84,6 +84,7 @@ def long_term(llm, log):
         for key, value, category in MEMORIES:
             mem.upsert("C-1003", key, value, category, consent=True) if category != "event" else \
                 mem.remember_event("C-1003", key, value)
+        mem.retrieve("C-1003", "warm up", k=1, token_cap=1000)   # load the model and embed memories before timing
         hit1 = hit3 = 0
         t0 = time.perf_counter()
         for query, gold in QUERIES:
