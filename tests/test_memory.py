@@ -64,6 +64,20 @@ def test_forget_removes_everywhere():
     assert repo._one("SELECT COUNT(*) AS n FROM tombstones WHERE customer_id = ?", (C1,))["n"] == 1
 
 
+def test_forget_also_clears_agent_checkpoints_of_this_customer_only():
+    """RC-07 on Colab: the agent's checkpoint (agent_runs) kept the retrieved 'contact_channel = sms'."""
+    repo = S.fresh_repo()
+    mem = LongTermMemory(repo, now_fn=lambda: DAY1)
+    mem.upsert(C1, "contact_channel", "sms", "preference", consent=True)
+    saved = [{"key": "contact_channel", "value": "sms", "category": "preference"}]
+    repo.save_agent_step("run-c1", 1, json.dumps({"customer_id": C1, "memory": saved}), "done")
+    repo.save_agent_step("run-c2", 1, json.dumps({"customer_id": "C-1002", "memory": saved}), "done")
+    mem.forget(C1, "contact_channel")
+    mine = json.loads(repo.load_agent_run("run-c1")["scratchpad_json"])   # still a valid checkpoint
+    assert "sms" not in json.dumps(mine).lower() and mine["customer_id"] == C1
+    assert "sms" in repo.load_agent_run("run-c2")["scratchpad_json"]   # another customer's run is untouched
+
+
 def test_describe_reads_only_this_customers_rows():
     repo = S.fresh_repo()                                       # the seed stores C-1002's 'email' preference
     mem = LongTermMemory(repo, now_fn=lambda: DAY1)
