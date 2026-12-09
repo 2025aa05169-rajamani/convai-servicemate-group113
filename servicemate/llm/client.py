@@ -130,6 +130,7 @@ class LLMClient:
         self.telemetry.log("llm_call", model=self.model_key, model_name=self.cfg["name"], purpose=purpose,
                            temperature=temperature, tokens_in=res.tokens_in, tokens_out=res.tokens_out,
                            latency_ms=res.latency_ms, cache_hit=res.cache_hit,
+                           quant=self.cfg.get("quant") or self.cfg.get("dtype"),     # 4bit | bfloat16 ...
                            original_latency_ms=original_latency_ms,
                            **({"case_id": case_id} if case_id else {}))   # else keep the harness context
 

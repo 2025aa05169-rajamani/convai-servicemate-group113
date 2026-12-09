@@ -249,3 +249,17 @@ def test_conversation_manager_events_pass_schema(tel):
                                             "turn_error"}
     assert all(e["run_id"] == "t1" and "schema_errors" not in e for e in events)
     assert "C-100" not in json.dumps(events)
+
+
+def test_llm_call_records_the_weight_format(tmp_path):
+    """Task 5(b): the optimisation table needs to know which calls ran on 4-bit weights."""
+    import os
+
+    from servicemate.llm.client import LLMClient
+    tel = Telemetry("q1", str(tmp_path), strict=True)
+    cache = os.path.join(str(tmp_path), "cache")
+    for key in ("qwen7b_4bit", "qwen7b"):                       # no model is loaded: _log only
+        LLMClient(key, tel, cache_dir=cache)._log(LLMResult("x", 10, 2, 50), 0.0, "parse", None, 50)
+    calls = [e for e in read_events(tel.path) if e["event"] == "llm_call"]
+    assert [c["quant"] for c in calls] == ["4bit", "bfloat16"]
+    assert all("schema_errors" not in c for c in calls)
