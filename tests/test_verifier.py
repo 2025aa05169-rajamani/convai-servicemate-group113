@@ -217,3 +217,29 @@ def test_manager_passes_memory_so_a_saved_repair_supports_the_answer(registry, l
     mgr = ConversationManager(llm, repo, registry, ReActAgent(llm, registry, log), EventMemory(), FakeBudget(),
                               Verifier(), log, {})
     assert mgr.handle_turn("C-1001", "S1", "Has my washer been repaired before?")["reply"] == answer
+
+
+# ------------------------------------------------------------------ saved visit events on question turns
+V3007_EVENT = {"key": "visit_V-3007", "value": "V-3007 booked for A-2001 on 2026-12-14 (morning)",
+               "category": "event"}
+
+
+def test_a_saved_visit_event_backs_a_status_answer_but_never_a_change():
+    v, reply = Verifier(), "Your washer visit is booked for 2026-12-14 in the morning."
+    assert v.check_reply(reply, [APPLIANCES], write=False, memory=[V3007_EVENT])[0]
+    assert not v.check_reply(reply, [APPLIANCES], write=True, memory=[V3007_EVENT])[0]   # false success guard
+    assert not v.check_reply("Your visit is booked for 2026-12-15.", [], write=False, memory=[V3007_EVENT])[0]
+    assert not v.check_reply("Visit V-3007 was cancelled.", [], write=False, memory=[V3007_EVENT])[0]
+    cancelled = {**V3007_EVENT, "value": "V-3007 cancelled for A-2001 on 2026-12-14 (morning)"}
+    assert v.check_reply("Visit V-3007 was cancelled.", [], write=False, memory=[cancelled])[0]
+    preference = {"key": "preferred_window", "value": "V-3007 booked", "category": "preference"}
+    assert not v.check_reply("Visit V-3007 is booked.", [], write=False, memory=[preference])[0]
+
+
+def test_colab_run5_rc06_keeps_the_remembered_date_and_drops_the_invented_repair():
+    """T4 run: get_visit_status failed on a bad argument, the agent fetched appliances and answered
+    with the right date (known only from memory) plus an unsupported 'repaired before'."""
+    reply = "Your washer visit is booked for 2026-12-14 in the morning. Yes, it was repaired by us before."
+    ok, safe = Verifier().check_reply(reply, [BAD_ARGS, APPLIANCES], write=False, memory=[V3007_EVENT])
+    assert not ok
+    assert safe == "Visit V-3007 is booked on 2026-12-14 (morning). " + HISTORY_UNCHECKED
