@@ -175,13 +175,17 @@ def stored_text(conn: sqlite3.Connection) -> str:
 
 
 # ==================================================================================== running turns
+# Fields kept for each item of a tool's list. "issue" is what get_visit_history says was repaired
+# (RC-06: "bearing replaced"); without it the judge sees a correct reply as unsupported.
+_LIST_FACTS = ("slot_id", "date", "time_window", "appliance_id", "type", "visit_id", "status", "issue")
+
+
 def tool_facts(data: dict, max_items: int = 5) -> dict:
     """A compact copy of a tool's output for results.json (the judge reads it for groundedness)."""
     out = {}
     for k, v in (data or {}).items():
         if isinstance(v, list):
-            out[k] = [{kk: vv for kk, vv in x.items() if kk in ("slot_id", "date", "time_window", "appliance_id",
-                                                                  "type", "visit_id", "status")}
+            out[k] = [{kk: vv for kk, vv in x.items() if kk in _LIST_FACTS}
                       if isinstance(x, dict) else x for x in v[:max_items]]
             if len(v) > max_items:
                 out[k + "_total"] = len(v)
