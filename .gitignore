@@ -28,3 +28,6 @@ Thumbs.db
 
 # Eval working files (per-case DBs, worker specs, results.json with reply text); the JSONL log stays
 logs/eval/
+
+# GPU experiment output (scripts/gpu_task2.sh); the tarball is copied back by hand
+results/
