@@ -82,7 +82,7 @@ def test_fenced_json_recovered(registry, log, repo):
     t = mgr.handle_turn(C1, "S1", "what's the weather?")
     assert t["route"] == "refuse"
     rungs = [(e["rung"], e["success"]) for e in events(log, "recovery")]
-    assert rungs == [("retry", False), ("repair", True)]
+    assert rungs == [("repair", True)]                              # repaired for free, no retry call
 
 
 def test_unparseable_output_asks_a_clarifying_question(registry, log, repo):

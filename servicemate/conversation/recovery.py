@@ -8,12 +8,15 @@ Entry point for the manager, after the parse LLM call:
     outcome.parsed  -> TurnParse or None;   outcome.message -> text for the user (clarify/refuse)
 
 What happens depends on the kind of violation (see validators.py):
-- model errors go up the ladder:
+- model errors go up the ladder, in DEFAULT_ORDER = repair -> retry -> repair:
     rung "retry"   - send the errors back to the model (generation settings "recovery", max_retries
                      times). Only for format errors (bad JSON / schema): a missing_slots mismatch is
                      derivable from the slots, so it skips the LLM and goes straight to repair.
     rung "repair"  - deterministic fixes: extract JSON, fix literals/enums/dates, recompute missing_slots
     rung "clarify" - give up on the output and ask the user a clarifying question
+  Repair runs first because it is free: on the GPU benchmark (v1, zero-shot) it alone took schema
+  validity from 63.5% to 96.2% (qwen2.5-3B) and 0% to 94.2% (phi-3.5-mini), while a retry cost ~300-1100
+  extra tokens per case. The final repair fixes a retry answer that is itself wrapped in ``` fences.
 - user-fixable problems (past date, unknown appliance/visit) -> "clarify" with a specific question
 - business-rule refusals (cancel < 24h, active visit exists, visit not active) -> "refuse"
 - a valid parse with missing required slots -> "clarify" asking for exactly those slots
@@ -31,6 +34,7 @@ from .schema import (AGENT_INTENTS, INTENTS, REQUIRED_SLOTS, SLOT_NAMES, TIME_WI
 from .validators import (ASK_USER_CODES, FORMAT_CODES, MODEL_CODES, REFUSE_CODES, error_code, error_codes)
 from servicemate.llm.gen_settings import gen_kwargs
 
+DEFAULT_ORDER = ("repair", "retry", "repair")
 MAX_RAW_ECHO_CHARS = 800          # cap on the bad output echoed back in the retry (token budget)
 
 
@@ -52,7 +56,7 @@ class RecoveryLadder:
     """`validator` implements contracts.Validator; `llm` implements contracts.LLM."""
 
     def __init__(self, llm, validator, telemetry, *, max_retries: int = 1,
-                 order: tuple[str, ...] = ("retry", "repair")):
+                 order: tuple[str, ...] = DEFAULT_ORDER):
         if set(order) - {"retry", "repair"}:
             raise ValueError(f"unknown rung in order: {order}")
         self.llm, self.validator, self.telemetry = llm, validator, telemetry
@@ -229,6 +233,10 @@ _INTENT_SYNONYMS = {
     "what_do_you_remember": "memory_query", "recall": "memory_query",
 }
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+# Bare enum values ({"intent": book_visit}): qwen2.5-3B with prompt v1 wrote these in 17/52 cases.
+# Only known schema values are quoted, so free text that happens to contain a comma is never touched.
+_ENUM_WORDS = sorted(set(INTENTS) | set(TIME_WINDOWS) | {"preference", "event", "profile"}, key=len, reverse=True)
+_BARE_ENUM = re.compile(r'(?<=[:\[,])(\s*)(' + "|".join(_ENUM_WORDS) + r')(?=\s*[,}\]])')
 
 
 def repair(raw: str, today) -> str | None:
@@ -301,6 +309,7 @@ def _loosen(text: str) -> str:
     text = re.sub(r"\bNone\b", "null", text)
     text = re.sub(r"\bTrue\b", "true", text)
     text = re.sub(r"\bFalse\b", "false", text)
+    text = _BARE_ENUM.sub(r'\1"\2"', text)
     if '"' not in text:                      # Python-dict style output
         text = text.replace("'", '"')
     return text
