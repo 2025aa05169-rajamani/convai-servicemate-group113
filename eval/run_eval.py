@@ -456,7 +456,7 @@ def run(plan: TestPlan, cases: list[Case], opts: Options, run_id: str, log_dir: 
     work_dir = os.path.join(log_dir, "eval", run_id)
     os.makedirs(work_dir, exist_ok=True)
     telemetry.log("run_start", config={**asdict(opts), "fake_script": bool(opts.fake_script),
-                                       "quant": _quant(opts.model),
+                                       "quant": _quant(opts.model), "gpu": _gpu(opts),
                                        "cases": [c.id for c in cases], "plan_version": plan.version,
                                        "seed_version": plan.seed_version, "git": _git_rev()})
     parent_llm = llm
@@ -573,9 +573,19 @@ def format_summary(run_id, opts, summary, results, log_path, work_dir) -> str:
 
 
 def _quant(model: str) -> str | None:
-    """Weight format of a model key: '4bit' for quantised models, else its dtype (None for 'fake')."""
+    """Weight format of a model key: '4bit' for quantised models, else the dtype it really loads in
+    (float16 on a T4, see llm/client.weight_dtype); None for 'fake'."""
+    from servicemate.llm.client import weight_dtype
     cfg = config.MODELS.get(model) or {}
-    return cfg.get("quant") or cfg.get("dtype")
+    return cfg.get("quant") or weight_dtype(model)
+
+
+def _gpu(opts) -> str | None:
+    """GPU name for the run_start config (None for a scripted fake model, which uses no GPU)."""
+    if opts.fake_script or opts.model not in config.MODELS:
+        return None
+    from servicemate.llm.client import gpu_name
+    return gpu_name()
 
 
 def _git_rev() -> str | None:

@@ -123,3 +123,15 @@ def test_model_load_is_reported_apart_from_turn_latency():
                                      "weights": weights}
     run = R.Run("r", {}, [load(30000), load(20000), load(500, weights=False)])   # embedder-only load ignored
     assert R.run_metrics(run)["load_s"] == 25.0
+
+
+def test_runs_on_different_gpus_are_flagged_in_the_model_table():
+    cfg = {"model": "qwen3b", "variant": "react", "improvements": True}
+    end = {"event": "run_end", "cases": 1, "passed": 1}
+    runs = {rid: R.Run(rid, {**cfg, "variant": v, "gpu": gpu}, [end]) for rid, v, gpu in (
+        ("a", "react", "NVIDIA L4"), ("b", "baseline", "Tesla T4"))}
+    a = R.table_5a_models(runs)
+    assert row(a, "qwen3b react v2")[-1] == "NVIDIA L4" and row(a, "qwen3b baseline v2")[-1] == "Tesla T4"
+    assert "Different GPUs (NVIDIA L4, Tesla T4)" in a
+    runs["b"].config["gpu"] = "NVIDIA L4"
+    assert "Different GPUs" not in R.table_5a_models(runs)
