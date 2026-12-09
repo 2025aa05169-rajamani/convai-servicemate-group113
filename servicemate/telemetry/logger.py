@@ -42,6 +42,7 @@ EVENT_SCHEMA: dict[str, tuple[str, ...]] = {
     "memory": ("op",),                       # upsert | forget | retrieve | describe | consent
     "verify": ("passed", "claims", "unsupported"),
     "judge": ("case_id", "judge_model", "scores"),
+    "judge_agreement": ("n", "kappa", "mae"),
     "turn": ("case_id", "session_id", "turn"),
     "case_result": ("case_id", "passed", "checks"),
     "run_end": ("cases", "passed"),                           # eval/run_eval.py summary

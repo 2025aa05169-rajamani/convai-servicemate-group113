@@ -175,6 +175,21 @@ def stored_text(conn: sqlite3.Connection) -> str:
 
 
 # ==================================================================================== running turns
+def tool_facts(data: dict, max_items: int = 5) -> dict:
+    """A compact copy of a tool's output for results.json (the judge reads it for groundedness)."""
+    out = {}
+    for k, v in (data or {}).items():
+        if isinstance(v, list):
+            out[k] = [{kk: vv for kk, vv in x.items() if kk in ("slot_id", "date", "time_window", "appliance_id",
+                                                                  "type", "visit_id", "status")}
+                      if isinstance(x, dict) else x for x in v[:max_items]]
+            if len(v) > max_items:
+                out[k + "_total"] = len(v)
+        elif isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+    return out
+
+
 def run_segment(plan: TestPlan, spec: dict, opts: Options, llm=None, telemetry=None) -> dict:
     """Run some turns of some cases on one database with one fresh object graph.
 
@@ -195,7 +210,8 @@ def run_segment(plan: TestPlan, spec: dict, opts: Options, llm=None, telemetry=N
     def recording_call(name, args, **kw):
         res = real_call(name, args, **kw)
         calls.append({"name": name, "ok": res.ok, "error_code": res.error_code,
-                      "needs_confirmation": res.needs_confirmation, "duplicate": res.duplicate})
+                      "needs_confirmation": res.needs_confirmation, "duplicate": res.duplicate,
+                      "error": res.error, "data": tool_facts(res.data)})
         return res
     registry.call = recording_call
 
