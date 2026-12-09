@@ -25,3 +25,6 @@ logs/debug/
 .DS_Store
 Thumbs.db
 .idea/
+
+# Eval working files (per-case DBs, worker specs, results.json with reply text); the JSONL log stays
+logs/eval/

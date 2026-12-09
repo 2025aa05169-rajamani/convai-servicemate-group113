@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 
 from servicemate.agent.common import canonical, observation, parse_json_object, simple_build
 from servicemate.contracts import ToolResult
+from servicemate.llm.gen_settings import gen_kwargs
 from servicemate.tools.registry import TRANSIENT_CODES
 
 REACT_INSTRUCTIONS = (
@@ -106,7 +107,7 @@ class ReActAgent:
                      "state": ctx.state_summary, "memory": ctx.memory, "history": ctx.history,
                      "scratchpad": ctx.scratchpad, "user": ctx.user_text}
             messages = prompt_builder.build_prompt(parts)[0] if prompt_builder else simple_build(parts)
-            res = self.llm.chat(messages, temperature=0.0, json_mode=True, max_tokens=300, purpose="react")
+            res = self.llm.chat(messages, **gen_kwargs("react"))
             ctx.tokens += res.tokens_in + res.tokens_out
             action = parse_json_object(res.text)
             ctx.step += 1

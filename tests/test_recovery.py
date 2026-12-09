@@ -22,8 +22,8 @@ GOOD = json.dumps({"intent": "book_visit",
 def repo():
     return FakeRuleRepo(
         appliances={"A-2001": {"customer_id": CUST}, "A-2002": {"customer_id": CUST}},
-        visits={"V-3001": {"customer_id": CUST, "appliance_id": "A-2002", "status": "scheduled",
-                           "date": "2026-12-06", "window": "morning"}})
+        visits={"V-3001": {"customer_id": CUST, "appliance_id": "A-2002", "status": "booked",
+                           "date": "2026-12-06", "time_window": "morning"}})
 
 
 def ladder(repo, scripted, **kw):
@@ -79,9 +79,10 @@ def test_repair_first_order_saves_the_llm_call(repo):
 
 def test_missing_slot_inconsistency_is_repaired(repo):
     bad = json.dumps({"intent": "book_visit", "slots": {"appliance_id": "A-2001"}, "missing_slots": []})
-    lad, _, _ = ladder(repo, [bad])                        # retry returns the same mistake
+    lad, llm, log = ladder(repo, ["unused"])
     out = lad.handle(MSGS, bad, CUST, NOW)
-    assert out.rung == "repair" and out.action == "clarify"
+    assert llm.calls == [] and recovery_events(log) == [("repair", True)]   # derivable: no LLM retry
+    assert out.rung == "repair" and out.action == "clarify" and out.reason == "missing"
     assert out.parsed.missing_slots == ["date", "time_window"]
     assert "the day you would like and a time window" in out.message
 
@@ -193,3 +194,26 @@ def test_repair_needs_agent_and_memory():
     assert p.needs_agent is False
     assert [(m.key, m.category) for m in p.memory_candidates] == [("preferred_window", "preference")]
     assert fixed('{"intent": "book_visit"}').needs_agent is True
+
+
+def test_outcome_reasons(repo):
+    lad = ladder(repo, ["nope"])[0]
+    assert lad.handle(MSGS, GOOD, CUST, NOW).reason == "ok"
+    assert lad.handle(MSGS, GOOD.replace("2026-12-06", "2026-12-01"), CUST, NOW).reason == "rule"
+    assert lad.handle(MSGS, "nope", CUST, NOW).reason == "unparseable"
+    cancel = json.dumps({"intent": "cancel_visit", "slots": {"visit_id": "V-3001"}})
+    out = lad.handle(MSGS, cancel, CUST, NOW)
+    assert (out.action, out.reason) == ("refuse", "rule")
+
+
+def test_log_fields_on_every_event(repo):
+    lad, _, log = ladder(repo, ["nope"])
+    lad.handle(MSGS, "nope", CUST, NOW, case_id="T-2", prompt_version="v1", session_id="S9")
+    assert log.events and all(e["prompt_version"] == "v1" and e["session_id"] == "S9" for e in log.events)
+
+
+def test_retry_uses_recovery_generation_settings(repo):
+    lad, llm, _ = ladder(repo, [GOOD])
+    lad.handle(MSGS, "not json", CUST, NOW)
+    kw = llm.calls[0][1]
+    assert (kw["purpose"], kw["temperature"], kw["json_mode"]) == ("recovery", 0.0, True)

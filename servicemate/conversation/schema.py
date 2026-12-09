@@ -27,6 +27,7 @@ TimeWindow = Literal["morning", "afternoon", "evening"]
 TIME_WINDOWS: tuple[str, ...] = TimeWindow.__args__  # type: ignore[attr-defined]
 
 # Slots that must be known before code may act on an intent. Anything else is optional.
+# Single source of truth: the manager, validators, benchmark and M4's test plan all use this table.
 REQUIRED_SLOTS: dict[str, tuple[str, ...]] = {
     "check_warranty": ("appliance_id",),
     "book_visit": ("appliance_id", "date", "time_window"),

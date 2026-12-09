@@ -4,11 +4,14 @@ Entry point for the manager, after the parse LLM call:
 
     outcome = ladder.handle(messages, raw, customer_id, today, case_id=...)
     outcome.action  -> "proceed" | "clarify" | "refuse"
+    outcome.reason  -> "ok" | "missing" (required slots unknown) | "rule" (business rule) | "unparseable"
     outcome.parsed  -> TurnParse or None;   outcome.message -> text for the user (clarify/refuse)
 
 What happens depends on the kind of violation (see validators.py):
-- model errors (bad JSON, schema, missing_slots inconsistent) go up the ladder:
-    rung "retry"   - send the errors back to the model, temperature 0 (max_retries times)
+- model errors go up the ladder:
+    rung "retry"   - send the errors back to the model (generation settings "recovery", max_retries
+                     times). Only for format errors (bad JSON / schema): a missing_slots mismatch is
+                     derivable from the slots, so it skips the LLM and goes straight to repair.
     rung "repair"  - deterministic fixes: extract JSON, fix literals/enums/dates, recompute missing_slots
     rung "clarify" - give up on the output and ask the user a clarifying question
 - user-fixable problems (past date, unknown appliance/visit) -> "clarify" with a specific question
@@ -25,16 +28,16 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from .schema import (AGENT_INTENTS, INTENTS, REQUIRED_SLOTS, SLOT_NAMES, TIME_WINDOWS, TurnParse)
-from .validators import (ASK_USER_CODES, MODEL_CODES, REFUSE_CODES, error_code, error_codes)
+from .validators import (ASK_USER_CODES, FORMAT_CODES, MODEL_CODES, REFUSE_CODES, error_code, error_codes)
+from servicemate.llm.gen_settings import gen_kwargs
 
-RETRY_TEMPERATURE = 0.0
-RETRY_MAX_TOKENS = 300
 MAX_RAW_ECHO_CHARS = 800          # cap on the bad output echoed back in the retry (token budget)
 
 
 @dataclass
 class RecoveryOutcome:
     action: str                               # proceed | clarify | refuse
+    reason: str = "ok"                        # ok | missing | rule | unparseable
     parsed: TurnParse | None = None
     message: str | None = None                # user-facing text for clarify/refuse
     rung: str | None = None                   # None (valid first time) | retry | repair | clarify
@@ -57,21 +60,25 @@ class RecoveryLadder:
 
     # ------------------------------------------------------------------ main entry
     def handle(self, messages: list[dict], raw: str, customer_id: str, today,
-               *, case_id: str | None = None) -> RecoveryOutcome:
+               *, case_id: str | None = None, **log_fields) -> RecoveryOutcome:
+        """`log_fields` (e.g. prompt_version, session_id, turn) are added to every logged event."""
+        self._log_fields = {"case_id": case_id, **log_fields}
         parsed, errors = self.validator.parse_and_check(raw, customer_id, today)
         out = RecoveryOutcome(action="proceed", parsed=parsed, errors=errors,
                               initial_codes=error_codes(errors))
         self.telemetry.log("validation", ok=not errors, codes=out.initial_codes,
-                           format_ok=parsed is not None, case_id=case_id)
+                           format_ok=parsed is not None, **self._log_fields)
 
         if _has_model_errors(errors):
             last_raw = raw
             for rung in self.order:
                 if rung == "retry":
                     for _ in range(self.max_retries):
+                        if not _has_format_errors(errors):
+                            break
                         last_raw, t_in, t_out = self._retry(messages, last_raw, errors, case_id, out)
                         parsed, errors = self.validator.parse_and_check(last_raw, customer_id, today)
-                        if self._log_rung("retry", errors, case_id, out, parsed, t_in, t_out):
+                        if self._log_rung("retry", errors, out, parsed, t_in, t_out):
                             break
                 else:
                     candidates = [last_raw] if last_raw == raw else [last_raw, raw]
@@ -83,15 +90,15 @@ class RecoveryLadder:
                         if not _has_model_errors(e2):
                             parsed, errors = p2, e2
                             break
-                    self._log_rung("repair", errors, case_id, out, parsed)
+                    self._log_rung("repair", errors, out, parsed)
                 if not _has_model_errors(errors):
                     break
             out.parsed, out.errors = parsed, errors
             if _has_model_errors(errors):
-                out.rung = "clarify"
+                out.rung, out.reason = "clarify", "unparseable"
                 out.action, out.message = "clarify", generic_clarification(parsed)
                 self.telemetry.log("recovery", rung="clarify", success=True, codes=error_codes(errors),
-                                   case_id=case_id, tokens_in=0, tokens_out=0)
+                                   tokens_in=0, tokens_out=0, **self._log_fields)
                 return out
 
         return _route_valid(out)
@@ -103,25 +110,27 @@ class RecoveryLadder:
                     + "\n- ".join(str(e) for e in errors if error_code(e) in MODEL_CODES)
                     + "\nReturn ONLY the corrected JSON object, with no other text.")
         msgs = messages + [{"role": "assistant", "content": echo}, {"role": "user", "content": feedback}]
-        res = self.llm.chat(msgs, temperature=RETRY_TEMPERATURE, json_mode=True,
-                            max_tokens=RETRY_MAX_TOKENS, purpose="recovery", case_id=case_id)
+        res = self.llm.chat(msgs, case_id=case_id, **gen_kwargs("recovery"))
         out.extra_tokens_in += res.tokens_in
         out.extra_tokens_out += res.tokens_out
         out.llm_calls += 1
         return res.text, res.tokens_in, res.tokens_out
 
-    def _log_rung(self, rung, errors, case_id, out: RecoveryOutcome, parsed,
-                  t_in: int = 0, t_out: int = 0) -> bool:
+    def _log_rung(self, rung, errors, out: RecoveryOutcome, parsed, t_in: int = 0, t_out: int = 0) -> bool:
         ok = not _has_model_errors(errors)
         if ok and out.rung is None:
             out.rung = rung
         self.telemetry.log("recovery", rung=rung, success=ok, codes=error_codes(errors),
-                           format_ok=parsed is not None, tokens_in=t_in, tokens_out=t_out, case_id=case_id)
+                           format_ok=parsed is not None, tokens_in=t_in, tokens_out=t_out, **self._log_fields)
         return ok
 
 
 def _has_model_errors(errors: list[str]) -> bool:
     return any(error_code(e) in MODEL_CODES for e in errors)
+
+
+def _has_format_errors(errors: list[str]) -> bool:
+    return any(error_code(e) in FORMAT_CODES for e in errors)
 
 
 def _route_valid(out: RecoveryOutcome) -> RecoveryOutcome:
@@ -130,13 +139,16 @@ def _route_valid(out: RecoveryOutcome) -> RecoveryOutcome:
     refuse = [by_code[c] for c in by_code if c in REFUSE_CODES]
     ask = [by_code[c] for c in by_code if c in ASK_USER_CODES]
     if refuse:
-        out.action, out.message = "refuse", " ".join(_violation_message(e) for e in refuse)
+        out.action, out.reason = "refuse", "rule"
+        out.message = " ".join(_violation_message(e) for e in refuse)
     elif ask:
-        out.action, out.message = "clarify", " ".join(_violation_message(e) for e in ask)
-    elif out.parsed is not None and out.parsed.missing_slots:
-        out.action, out.message = "clarify", ask_for_missing(out.parsed.intent, out.parsed.missing_slots)
+        out.action, out.reason = "clarify", "rule"
+        out.message = " ".join(_violation_message(e) for e in ask)
+    elif out.parsed is not None and out.parsed.required_missing():
+        out.action, out.reason = "clarify", "missing"
+        out.message = ask_for_missing(out.parsed.intent, out.parsed.required_missing())
     else:
-        out.action = "proceed"
+        out.action, out.reason = "proceed", "ok"
     return out
 
 
