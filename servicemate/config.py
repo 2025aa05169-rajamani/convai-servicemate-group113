@@ -57,7 +57,7 @@ SEED = 1234                                             # reproducible sampling
 CONTEXT_LIMIT = 3000      # Task 6: whole prompt + reply reserve
 REPLY_RESERVE = 400
 SAFETY_MARGIN = 0.05
-MAX_REACT_STEPS = 6
+MAX_REACT_STEPS = 8   # was 6: Colab MS-06 needed 7 (two wrong technicians, then one send-back)
 DB_PATH = "data/servicemate.db"
 LOG_DIR = "logs"
 
