@@ -74,6 +74,20 @@ def _check_date(ctx: ToolContext, date: str) -> ToolResult | None:
     return None
 
 
+def _not_suitable(ctx: ToolContext, app_type: str, slot: dict) -> ToolResult:
+    """The technician cannot service this appliance. The agent usually called check_availability without
+    appliance_type (Colab MS-05/MS-06 burned their steps on this), so name the slots that would work."""
+    free = ctx.repo.list_slots(slot["date"], slot["time_window"], app_type)
+    where = f"{slot['date']} ({slot['time_window']})"
+    if free:
+        ids = ", ".join(x["slot_id"] for x in free)
+        msg = f"That technician does not service {app_type} appliances. Free {app_type} slots on {where}: {ids}."
+    else:
+        msg = (f"That technician does not service {app_type} appliances, and no {app_type} technician is free on "
+               f"{where}. Call check_availability with appliance_type \"{app_type}\" for other times.")
+    return _err("SLOT_NOT_SUITABLE", msg, suitable_slots=[x["slot_id"] for x in free])
+
+
 def _new_pending(ctx: ToolContext, write_tool: str, args: dict) -> str:
     token = secrets.token_hex(4)
     expires = (ctx.now + timedelta(minutes=PENDING_TTL_MINUTES)).isoformat()
@@ -177,7 +191,7 @@ def propose_booking(ctx: ToolContext, args: dict) -> ToolResult:
     if bad:
         return bad
     if app["type"].lower() not in (slot["skills"] or "").lower():
-        return _err("SLOT_NOT_SUITABLE", f"That technician does not service {app['type']} appliances.")
+        return _not_suitable(ctx, app["type"], slot)
     w = ctx.repo.get_warranty(app["appliance_id"])
     in_w = bool(w and w["start_date"] <= ctx.now.date().isoformat() <= w["end_date"])
     fee = "no charge (under warranty)" if in_w else f"a ${OUT_OF_WARRANTY_FEE} visit fee (out of warranty)"
@@ -224,7 +238,7 @@ def propose_reschedule(ctx: ToolContext, args: dict) -> ToolResult:
         return bad
     app = ctx.repo.get_appliance(ctx.customer_id, v["appliance_id"])
     if app and app["type"].lower() not in (slot["skills"] or "").lower():
-        return _err("SLOT_NOT_SUITABLE", f"That technician does not service {app['type']} appliances.")
+        return _not_suitable(ctx, app["type"], slot)
     hours = (_visit_dt(v["date"], v["time_window"]) - ctx.now).total_seconds() / 3600
     if hours < CANCEL_MIN_HOURS:
         return _err("RULE_CANCEL_24H", f"Visits cannot be changed less than {CANCEL_MIN_HOURS} hours before "
