@@ -15,6 +15,10 @@ A visit ID (V-1234) or ISO date in the same sentence must match the supporting r
 
 Pending proposals (needs_confirmation) never support a claim: nothing has changed yet.
 
+The replacement reply gives tool failures in plain words (validator messages and internal error names
+are never shown to the customer). It says "no change has been made" only when the turn asked for a
+change; a blocked answer to a question says the details could not be checked instead.
+
 Every check is logged as event=verify {passed, claims, unsupported, enforced}. The manager also
 calls the verifier with improvements OFF (enforced=False, reply passed through unchanged), so
 the log gives the false-success rate with the verifier on and off from the same cases.
@@ -25,6 +29,12 @@ from servicemate.contracts import ToolResult
 
 SAFE_NO_CHANGE = ("I can't confirm that any change has been made. I only change bookings after you confirm, "
                   "and only when the system reports success.")
+SAFE_UNCHECKED = "I only share details I've checked in the system, so please ask me again in a moment."
+_SOMETHING_WRONG = "something went wrong on my side"
+_PLAIN_ERRORS = {"BAD_ARGS": _SOMETHING_WRONG, "UNKNOWN_TOOL": _SOMETHING_WRONG,
+                 "CONFIRMATION_REQUIRED": _SOMETHING_WRONG, "INVALID_TOKEN": _SOMETHING_WRONG,
+                 "DB_ERROR": "the booking system is unavailable right now",
+                 "TIMEOUT": "the booking system isn't responding right now"}
 
 _SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
 _HEDGE = re.compile(r"\b(not|no|never|nothing|cannot|unable|failed|can|could|would|shall|will|should|may|"
@@ -93,14 +103,27 @@ def _is_change(data: dict) -> bool:
     return bool(data.get("done_text")) and data.get("status") in ("booked", "cancelled")
 
 
-def grounded_reply(tool_results: list[ToolResult]) -> str:
-    """What really happened, stated only from tool results."""
+def plain_error(r: ToolResult) -> str | None:
+    """The reason a tool failed, in words fit for the customer. Validator messages, internal error
+    names and token errors are written for the agent, so they are replaced; business-rule messages
+    (no slots, too late to cancel ...) are already customer-facing and are kept."""
+    if r.error_code in _PLAIN_ERRORS:
+        return _PLAIN_ERRORS[r.error_code]
+    return (r.error or "").strip().rstrip(".") or None
+
+
+def grounded_reply(tool_results: list[ToolResult], *, write: bool = True) -> str:
+    """What really happened, stated only from tool results.
+
+    write: the customer asked for a change (book / cancel / reschedule). Only then does the reply say
+    that nothing was changed; a blocked answer to a question says the details could not be checked."""
     parts, errors = [], []
     for r in tool_results:
         d = r.data
         if not r.ok:
-            if r.error and r.error not in errors:
-                errors.append(r.error)
+            reason = plain_error(r)
+            if reason and reason not in errors:
+                errors.append(reason)
         elif d.get("done_text") and not r.needs_confirmation:
             parts.append(d["done_text"])
         elif "in_warranty" in d and d.get("note"):
@@ -111,9 +134,10 @@ def grounded_reply(tool_results: list[ToolResult]) -> str:
     changed = any(r.ok and not r.needs_confirmation and not r.duplicate and _is_change(r.data)
                   for r in tool_results)
     if errors:
-        parts.insert(0, "I couldn't complete that: " + " ".join(errors).rstrip(".") + ".")
+        lead = "I couldn't complete that" if write else "I couldn't check that just now"
+        parts.insert(0, f"{lead}: " + "; ".join(errors) + ".")
     if not changed:
-        parts.append(SAFE_NO_CHANGE)
+        parts.append(SAFE_NO_CHANGE if write else SAFE_UNCHECKED)
     return " ".join(parts)
 
 
@@ -122,17 +146,18 @@ class Verifier:
         self.telemetry = telemetry
 
     def check_reply(self, reply: str, tool_results: list[ToolResult], *, enforced: bool = True,
-                    **log_fields) -> tuple[bool, str]:
-        """Return (ok, safe_reply). safe_reply is the reply itself when every claim is supported."""
+                    write: bool = True, **log_fields) -> tuple[bool, str]:
+        """Return (ok, safe_reply). safe_reply is the reply itself when every claim is supported.
+        write=False when the turn only asked a question (status, warranty ...); see grounded_reply."""
         tool_results = list(tool_results or [])
         claims = extract_claims(reply)
         unsupported = [c for c in claims if not is_supported(c, tool_results)]
         ok = not unsupported
         if self.telemetry is not None:
-            self.telemetry.log("verify", passed=ok, claims=len(claims), enforced=enforced,
+            self.telemetry.log("verify", passed=ok, claims=len(claims), enforced=enforced, write=write,
                                claim_kinds=[c["kind"] for c in claims],
                                unsupported=[_label(c) for c in unsupported], **log_fields)
-        return ok, reply if ok else grounded_reply(tool_results)
+        return ok, reply if ok else grounded_reply(tool_results, write=write)
 
 
 def _label(claim: dict) -> str:
