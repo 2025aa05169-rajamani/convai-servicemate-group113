@@ -26,6 +26,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import statistics
 import sys
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ class Run:
     run_id: str
     config: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
+    repeat_tag: str = ""                 # set by load_runs when another run has the same setup
 
     def of(self, *names: str) -> list[dict]:
         return [e for e in self.events if e.get("event") in names]
@@ -59,11 +61,38 @@ class Run:
         return "eval" if "variant" in self.config else "other"
 
     @property
-    def label(self) -> str:
+    def setup(self) -> str:
         c = self.config
         if self.kind != "eval":
             return self.run_id
         return f"{c.get('model')} {c.get('variant')} {'v2' if c.get('improvements', True) else 'v1'}"
+
+    @property
+    def label(self) -> str:
+        """The setup, plus the run's start time when repeats of the same setup are loaded together."""
+        return f"{self.setup} ({self.repeat_tag})" if self.repeat_tag else self.setup
+
+
+_RUN_TIME = re.compile(r"_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$")
+
+
+def _tag_repeats(runs: dict[str, "Run"]):
+    """Repeat runs of one setup (latency spread, reruns after a fix) would share a label: tag each with
+    its start time from the run_id ('12-09 19:31'), or the whole run_id if two started the same minute."""
+    by_setup: dict[str, list[Run]] = {}
+    for r in runs.values():
+        if r.kind == "eval":
+            by_setup.setdefault(r.setup, []).append(r)
+    for group in by_setup.values():
+        if len(group) < 2:
+            continue
+        tags = {}
+        for r in group:
+            m = _RUN_TIME.search(r.run_id)
+            tags[r.run_id] = f"{m[2]}-{m[3]} {m[4]}:{m[5]}" if m else r.run_id
+        unique = len(set(tags.values())) == len(tags)
+        for r in group:
+            r.repeat_tag = tags[r.run_id] if unique else r.run_id
 
 
 def load_runs(paths: list[str]) -> dict[str, Run]:
@@ -80,6 +109,7 @@ def load_runs(paths: list[str]) -> dict[str, Run]:
                 run.events.append(e)
                 if e.get("event") == "run_start":
                     run.config = e.get("config") or {}
+    _tag_repeats(runs)
     return runs
 
 
