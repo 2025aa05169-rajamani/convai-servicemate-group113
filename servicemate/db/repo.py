@@ -253,7 +253,7 @@ class Repo:
         return {r["key"]: json.loads(r["vector"]) for r in rows}
 
     def scrub_sessions(self, customer_id: str, pattern) -> int:
-        """Replace a forgotten value in the saved conversation states of this customer."""
+        """Replace a forgotten value in this customer's saved conversation states and agent checkpoints."""
         changed = 0
         with self.tx() as c:
             sessions = [r[0] for r in c.execute("SELECT session_id FROM sessions WHERE customer_id = ?",
@@ -265,4 +265,17 @@ class Repo:
                         if new != row[1]:
                             c.execute(f"UPDATE {table} SET state_json = ? WHERE rowid = ?", (new, row[0]))
                             changed += 1
+            # Agent checkpoints (Task 3d) copy the retrieved memories into their scratchpad; the table has no
+            # customer column, so the owner is read from the checkpoint itself.
+            for rowid, payload in c.execute("SELECT rowid, scratchpad_json FROM agent_runs").fetchall():
+                if not payload or not pattern.search(payload):
+                    continue
+                try:
+                    owner = json.loads(payload).get("customer_id")
+                except (ValueError, AttributeError):
+                    continue
+                if owner == customer_id:
+                    c.execute("UPDATE agent_runs SET scratchpad_json = ? WHERE rowid = ?",
+                              (pattern.sub("[forgotten]", payload), rowid))
+                    changed += 1
         return changed
