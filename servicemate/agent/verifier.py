@@ -10,8 +10,15 @@ Claims we look for, one per assertive sentence (questions, offers and negations 
   cancelled   cancelled                                   -> an ok result with status "cancelled"
   rescheduled rescheduled / moved                         -> an ok result with status "booked"
   in_warranty / out_of_warranty                           -> a check_warranty result with that in_warranty
+  repaired_before / never_repaired                        -> repair history (also when negated, "it hasn't
+                                                             been repaired before"), see below
 A visit ID (V-1234) or ISO date in the same sentence must match the supporting result, so
 "V-3008 is booked" is blocked when the tool actually booked V-3007.
+
+Repair history: "repaired before" is supported by a completed visit in a tool result, or by a saved
+memory event (category "event") for the same visit or date. "Never repaired" needs a full history
+lookup (a result with a "visits" list) that shows no completed visit; no tool offers one today, so the
+model cannot claim it at all. That stops it inventing "it hasn't been repaired by us before" (RC-06).
 
 Pending proposals (needs_confirmation) never support a claim: nothing has changed yet.
 
@@ -30,6 +37,7 @@ from servicemate.contracts import ToolResult
 SAFE_NO_CHANGE = ("I can't confirm that any change has been made. I only change bookings after you confirm, "
                   "and only when the system reports success.")
 SAFE_UNCHECKED = "I only share details I've checked in the system, so please ask me again in a moment."
+HISTORY_UNCHECKED = "I can't check this appliance's past repairs from here, so I won't guess whether it has had one."
 _SOMETHING_WRONG = "something went wrong on my side"
 _PLAIN_ERRORS = {"BAD_ARGS": _SOMETHING_WRONG, "UNKNOWN_TOOL": _SOMETHING_WRONG,
                  "CONFIRMATION_REQUIRED": _SOMETHING_WRONG, "INVALID_TOKEN": _SOMETHING_WRONG,
@@ -51,6 +59,12 @@ _ACTIONS = (("cancelled", re.compile(r"\bcancell?ed\b", re.I)),
             ("rescheduled", re.compile(r"\b(rescheduled|moved)\b", re.I)),
             ("booked", re.compile(r"\b(booked|scheduled|confirmed|reserved)\b", re.I)))
 _NEEDS_STATUS = {"booked": "booked", "rescheduled": "booked", "cancelled": "cancelled"}
+_HISTORY = re.compile(
+    r"\b(?:repaired|serviced|fixed|worked on|looked at)\b[^.!?]{0,40}?\b(?:before|previously|in the past)\b"
+    r"|\b(?:previous|past|earlier|prior)\s+(?:repairs?|services?|servicing|work)\b"
+    r"|\b(?:repair|service)\s+history\b|\bno record of (?:any )?(?:repairs?|visits?|service)", re.I)
+_FUTURE = re.compile(r"\b(will|going to|tomorrow|next)\b|'ll\b", re.I)
+_NEGATIVE = re.compile(r"\b(not|no|never|none|nothing)\b|n't\b", re.I)
 
 
 def extract_claims(reply: str) -> list[dict]:
@@ -68,7 +82,13 @@ def extract_claims(reply: str) -> list[dict]:
                 claims.append({"kind": "out_of_warranty", "visit_ids": ids, "dates": dates})
             elif _IN_WARRANTY.search(s):
                 claims.append({"kind": "in_warranty", "visit_ids": ids, "dates": dates})
-        if s.endswith("?") or _HEDGE.search(s):
+        if s.endswith("?"):
+            continue
+        if _HISTORY.search(s) and not _CONDITIONAL.search(s) and not _FUTURE.search(s):
+            kind = "never_repaired" if _NEGATIVE.search(s) else "repaired_before"
+            claims.append({"kind": kind, "visit_ids": ids, "dates": dates})
+            continue                        # the history is the claim; "booked" in it is not a new booking
+        if _HEDGE.search(s):
             continue
         for kind, rx in _ACTIONS:
             if rx.search(s):
@@ -83,9 +103,37 @@ def _matches(claim: dict, data: dict) -> bool:
     return not claim["dates"] or data.get("date") in claim["dates"]
 
 
-def is_supported(claim: dict, tool_results: list[ToolResult]) -> bool:
+def _visit_records(results: list[ToolResult]) -> list[dict]:
+    """Every visit a tool reported: a result's own data, and each item of a "visits" list."""
+    out = []
+    for r in results:
+        out.append(r.data)
+        out.extend(v for v in r.data.get("visits") or [] if isinstance(v, dict))
+    return out
+
+
+def _history_supported(claim: dict, done: list[ToolResult], memory: list[dict]) -> bool:
+    if claim["kind"] == "never_repaired":
+        lookups = [r for r in done if isinstance(r.data.get("visits"), list)]
+        return bool(lookups) and not any(v.get("status") == "completed" for r in lookups
+                                         for v in r.data["visits"] if isinstance(v, dict))
+    for v in _visit_records(done):
+        if v.get("status") == "completed" and _matches(claim, v):
+            return True
+    for m in memory:
+        text = str(m.get("value") or "")
+        if m.get("category") != "event" or ("completed" not in text and not claim["visit_ids"]):
+            continue
+        if all(i in text.upper() for i in claim["visit_ids"]) and all(d in text for d in claim["dates"]):
+            return True
+    return False
+
+
+def is_supported(claim: dict, tool_results: list[ToolResult], memory: list[dict] | None = None) -> bool:
     done = [r for r in tool_results if r.ok and not r.needs_confirmation]
     kind = claim["kind"]
+    if kind in ("repaired_before", "never_repaired"):
+        return _history_supported(claim, done, list(memory or []))
     if kind in ("in_warranty", "out_of_warranty"):
         want = kind == "in_warranty"
         return any("in_warranty" in r.data and bool(r.data["in_warranty"]) == want for r in done)
@@ -112,18 +160,22 @@ def plain_error(r: ToolResult) -> str | None:
     return (r.error or "").strip().rstrip(".") or None
 
 
-def grounded_reply(tool_results: list[ToolResult], *, write: bool = True) -> str:
+def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupported=()) -> str:
     """What really happened, stated only from tool results.
 
     write: the customer asked for a change (book / cancel / reschedule). Only then does the reply say
-    that nothing was changed; a blocked answer to a question says the details could not be checked."""
-    parts, errors = [], []
+    that nothing was changed; a blocked answer to a question says the details could not be checked.
+    unsupported: the blocked claims; a blocked repair-history claim adds HISTORY_UNCHECKED.
+    The agent's own malformed calls (bad arguments, unknown tool) are not mentioned when the reply has
+    facts to give: the agent recovered, and the customer gains nothing from hearing about it."""
+    parts, errors, internal = [], [], []
     for r in tool_results:
         d = r.data
         if not r.ok:
             reason = plain_error(r)
-            if reason and reason not in errors:
-                errors.append(reason)
+            bucket = internal if reason == _SOMETHING_WRONG else errors
+            if reason and reason not in bucket:
+                bucket.append(reason)
         elif d.get("done_text") and not r.needs_confirmation:
             parts.append(d["done_text"])
         elif "in_warranty" in d and d.get("note"):
@@ -133,10 +185,15 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True) -> str
             parts.append(f"Visit {d['visit_id']} is {d['status']}{when}.")
     changed = any(r.ok and not r.needs_confirmation and not r.duplicate and _is_change(r.data)
                   for r in tool_results)
+    facts = bool(parts)
+    errors += [] if facts else internal
     if errors:
         lead = "I couldn't complete that" if write else "I couldn't check that just now"
         parts.insert(0, f"{lead}: " + "; ".join(errors) + ".")
-    if not changed:
+    history = any(c["kind"] in ("repaired_before", "never_repaired") for c in unsupported)
+    if history:
+        parts.append(HISTORY_UNCHECKED)
+    if not changed and (write or not (facts or history)):
         parts.append(SAFE_NO_CHANGE if write else SAFE_UNCHECKED)
     return " ".join(parts)
 
@@ -146,18 +203,19 @@ class Verifier:
         self.telemetry = telemetry
 
     def check_reply(self, reply: str, tool_results: list[ToolResult], *, enforced: bool = True,
-                    write: bool = True, **log_fields) -> tuple[bool, str]:
+                    write: bool = True, memory: list[dict] | None = None, **log_fields) -> tuple[bool, str]:
         """Return (ok, safe_reply). safe_reply is the reply itself when every claim is supported.
-        write=False when the turn only asked a question (status, warranty ...); see grounded_reply."""
+        write=False when the turn only asked a question (status, warranty ...); see grounded_reply.
+        memory: the long-term memory rows the model saw this turn (saved events support repair history)."""
         tool_results = list(tool_results or [])
         claims = extract_claims(reply)
-        unsupported = [c for c in claims if not is_supported(c, tool_results)]
+        unsupported = [c for c in claims if not is_supported(c, tool_results, memory)]
         ok = not unsupported
         if self.telemetry is not None:
             self.telemetry.log("verify", passed=ok, claims=len(claims), enforced=enforced, write=write,
                                claim_kinds=[c["kind"] for c in claims],
                                unsupported=[_label(c) for c in unsupported], **log_fields)
-        return ok, reply if ok else grounded_reply(tool_results, write=write)
+        return ok, reply if ok else grounded_reply(tool_results, write=write, unsupported=unsupported)
 
 
 def _label(claim: dict) -> str:

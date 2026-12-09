@@ -285,7 +285,7 @@ class ConversationManager:
             dup = next((r for r in result.tool_results if r.duplicate and r.data.get("done_text")), None)
             write = any(i in WRITE_INTENTS for i in intents)
             reply = dup.data["done_text"] if dup else self._verify(result.final_text, result.tool_results,
-                                                                    write=write)
+                                                                    write=write, memory=memory)
             state.move_to(Stage.COLLECTING if reply.rstrip().endswith("?") else Stage.IDLE)
             if state.stage == Stage.IDLE:
                 self._clear_slots(state)
@@ -381,15 +381,15 @@ class ConversationManager:
         parts = {"system": reply_system_prompt(self.now_fn()),       # plain-text reply prompt, never JSON
                  "tools": [], "state": self._summary(state), "memory": memory, "history": history, "scratchpad": [], "user": user_text}
         res = self.llm.chat(self.pb.build_prompt(parts)[0], **gen_kwargs("reply"))
-        return self._verify(res.text, [])
+        return self._verify(res.text, [], memory=memory)
 
-    def _verify(self, reply: str, tool_results: list[ToolResult], *, write: bool = True) -> str:
+    def _verify(self, reply: str, tool_results: list[ToolResult], *, write: bool = True, memory=None) -> str:
         """Grounding check (M4's verifier). With improvements off it still runs and logs (enforced=False),
         so the false-success rate can be compared on/off, but the raw reply is returned.
         write=False for a turn that only asked a question, so a blocked reply doesn't talk about changes."""
         ctx = {k: v for k, v in (getattr(self.registry, "log_ctx", None) or {}).items() if v is not None}
         ok, safe = self.verifier.check_reply(reply, tool_results, enforced=self.use_improvements, write=write,
-                                             **ctx)
+                                             memory=memory if isinstance(memory, list) else None, **ctx)
         return reply if ok or not self.use_improvements else safe
 
     @staticmethod

@@ -2,7 +2,8 @@
 import json
 
 from servicemate.agent.react import ReActAgent
-from servicemate.agent.verifier import SAFE_NO_CHANGE, SAFE_UNCHECKED, Verifier, extract_claims
+from servicemate.agent.verifier import (HISTORY_UNCHECKED, SAFE_NO_CHANGE, SAFE_UNCHECKED, Verifier,
+                                        extract_claims)
 from servicemate.contracts import ToolResult
 from servicemate.conversation.manager import ConversationManager
 from servicemate.fakes import FakeBudget, FakeLLM, FakeMemory
@@ -153,3 +154,66 @@ def test_manager_marks_a_status_question_as_not_a_change(registry, log, repo):
     reply = mgr.handle_turn("C-1001", "S1", "When is my fridge visit?")["reply"]
     assert reply.startswith("I couldn't check that just now") and "unexpected argument" not in reply
     assert SAFE_NO_CHANGE not in reply
+
+
+
+# ------------------------------------------------------------------ repair history (RC-06)
+STATUS_V3007 = ToolResult(ok=True, data={"visit_id": "V-3007", "appliance_id": "A-2001", "status": "booked",
+                                         "date": "2026-12-14", "time_window": "morning"})
+V3003_EVENT = {"key": "visit_V-3003", "value": "V-3003 completed for A-2001 on 2026-11-20 (morning)",
+               "category": "event"}
+
+
+def test_repair_history_sentences_are_claims_even_when_negated():
+    assert kinds("It hasn't been repaired by us before.") == ["never_repaired"]
+    assert kinds("We repaired it before, on 2026-11-20.") == ["repaired_before"]
+    assert kinds("There is no record of any repairs.") == ["never_repaired"]
+    assert kinds("Your past repairs: a bearing replacement.") == ["repaired_before"]
+    assert kinds("Has it been repaired before?") == []                     # a question
+    assert kinds("We'll fix it before Monday.") == []                      # the future, not history
+    assert kinds("If it was serviced before, let me know.") == []          # conditional
+
+
+def test_invented_no_repair_history_is_replaced_and_the_true_part_kept():
+    """Colab RC-06: the agent got V-3007's status after one malformed call, then made up the history."""
+    reply = "Your washer visit (visit ID: V-3007) is booked for morning on 2026-12-14. " \
+            "It hasn't been repaired by us before."
+    ok, safe = Verifier().check_reply(reply, [BAD_ARGS, STATUS_V3007], write=False)
+    assert not ok
+    assert safe == "Visit V-3007 is booked on 2026-12-14 (morning). " + HISTORY_UNCHECKED
+    assert "something went wrong" not in safe and SAFE_UNCHECKED not in safe   # the agent recovered
+
+
+def test_repair_history_is_supported_by_a_saved_event_or_a_completed_visit():
+    v = Verifier()
+    claim = "Yes - we repaired it before, on 2026-11-20."
+    assert v.check_reply(claim, [], write=False, memory=[V3003_EVENT])[0]
+    assert not v.check_reply("Yes - we repaired it before, on 2026-10-02.", [], write=False,
+                             memory=[V3003_EVENT])[0]                    # wrong date
+    assert not v.check_reply(claim, [], write=False)[0]                  # nothing to back it
+    done = ToolResult(ok=True, data={"visit_id": "V-3003", "status": "completed", "date": "2026-11-20"})
+    assert v.check_reply(claim, [done], write=False)[0]
+
+
+def test_no_repair_history_needs_a_full_history_lookup():
+    v, claim = Verifier(), "It hasn't been repaired by us before."
+    none_done = ToolResult(ok=True, data={"visits": [{"visit_id": "V-3007", "status": "booked"}]})
+    one_done = ToolResult(ok=True, data={"visits": [{"visit_id": "V-3003", "status": "completed"}]})
+    assert v.check_reply(claim, [none_done], write=False)[0]
+    assert not v.check_reply(claim, [one_done], write=False)[0]
+    assert not v.check_reply(claim, [STATUS_V3007], write=False, memory=[])[0]   # one visit is not a history
+
+
+def test_manager_passes_memory_so_a_saved_repair_supports_the_answer(registry, log, repo):
+    class EventMemory(FakeMemory):
+        def retrieve(self, customer_id, query, k=5, token_cap=300):
+            return [{"key": "visit_V-5009", "value": "V-5009 completed for A-1001 on 2026-11-20 (morning)",
+                     "category": "event"}]
+    answer = "Yes - your washer was repaired before, on 2026-11-20."
+    script = [json.dumps({"intent": "visit_status", "slots": {"visit_id": "V-5001"}, "missing_slots": [],
+                          "secondary_intents": [], "memory_candidates": [], "needs_agent": True}),
+              json.dumps({"final": answer})]
+    llm = FakeLLM(script)
+    mgr = ConversationManager(llm, repo, registry, ReActAgent(llm, registry, log), EventMemory(), FakeBudget(),
+                              Verifier(), log, {})
+    assert mgr.handle_turn("C-1001", "S1", "Has my washer been repaired before?")["reply"] == answer
