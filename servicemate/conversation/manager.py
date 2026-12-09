@@ -84,8 +84,11 @@ class _SafeBudget:
 
     def __init__(self, budget):
         self.budget, self.last_report = budget, None
+        self.enabled = True                              # False => plain assembly, no token-budget restriction
 
     def build_prompt(self, parts: dict):
+        if not self.enabled:
+            return simple_build(parts), None
         try:
             msgs, report = self.budget.build_prompt(parts)
         except (NotImplementedError, AttributeError):   # no budget manager given (e.g. unit tests with fakes)
@@ -102,7 +105,13 @@ class ConversationManager:
         self.validator, self.baseline, self.use_baseline = validator, baseline, use_baseline
         self.now_fn = now_fn or getattr(registry, "now_fn", config.now)    # one clock for tools and manager
         self.pb = _SafeBudget(budget)
+
+        self.use_improvements = True                  # True: tuned prompt (system_v2) + budget manager
+        self.last_error = ""                          # last swallowed LLM error (for UI/CLI diagnostics)
+        self._history: dict[str, list[dict]] = {}     # TODO[M3]: replace with ShortTermMemory strategies
+
         self.short_term = short_term or SlidingWindow(k=6)    # Task 4b: SlidingWindow or RollingSummary
+
         self._turn_results: list[ToolResult] = []
 
     # ================================================================== entry point
@@ -153,13 +162,11 @@ class ConversationManager:
             prefix = "I've dropped the pending request - nothing was changed. "
         elif decision in ("yes", "no"):
             return "There's nothing waiting for your confirmation right now.", "no_pending"
-
         memory = self._retrieve_memory(state.customer_id, user_text)
         history = self.short_term.build(state)
         parsed = self._parse(state, user_text, history, memory, now)
         if parsed is None:
             return prefix + "Sorry, I didn't quite get that. Could you rephrase it?", "parse_failed"
-
         state.intent = parsed.intent
         for k, v in parsed.slots.model_dump().items():
             if v:
@@ -185,7 +192,10 @@ class ConversationManager:
 
     # ================================================================== parse (M2 owns validation/recovery)
     def _system_prompt(self) -> str:
-        text = self.prompts.get("system_v2") or self.prompts.get("system_v1") or ""
+        if self.use_improvements:
+            text = self.prompts.get("system_v2") or self.prompts.get("system_v1") or ""
+        else:
+            text = self.prompts.get("system_v1") or ""
         text = re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()   # strip authoring comments
         return text or "You are ServiceMate, an assistant for an appliance repair service desk."
 
@@ -195,8 +205,15 @@ class ConversationManager:
                  "scratchpad": [], "user": user_text}
         messages = self.pb.build_prompt(parts)[0]
         error = ""
+        self.last_error = ""
         for _ in range(2):          # TODO[M2]: replace with recovery.recover() ladder
-            res = self.llm.chat(messages, temperature=0.0, json_mode=True, max_tokens=300, purpose="parse")
+            try:
+                res = self.llm.chat(messages, temperature=0.0, json_mode=True, max_tokens=300, purpose="parse")
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                self.telemetry.log("parse_llm_error", session_id=state.session_id, error=error[:300])
+                self.last_error = error
+                continue
             parsed, error = self._check(res.text, state.customer_id, now)
             if parsed is not None:
                 return parsed
@@ -204,6 +221,7 @@ class ConversationManager:
                                    {"role": "user", "content": f"Invalid output ({error}). Reply with only the "
                                                                "JSON object in the specified format."}]
         self.telemetry.log("parse_failed", session_id=state.session_id, error=error[:120])
+        self.last_error = self.last_error or error
         return None
 
     def _check(self, raw: str, customer_id: str, now):
@@ -361,6 +379,8 @@ class ConversationManager:
         return self._verify(res.text, [])
 
     def _verify(self, reply: str, tool_results: list[ToolResult]) -> str:
+        if not self.use_improvements:                               # improvements off: no verifier, raw reply
+            return reply
         try:
             ok, safe = self.verifier.check_reply(reply, tool_results)
             return reply if ok else safe

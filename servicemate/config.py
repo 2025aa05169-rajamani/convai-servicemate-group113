@@ -12,17 +12,25 @@ except ImportError:
 # qwen7b  : primary  (best JSON/tool-call following of the three families at this size)
 # llama3b : second model for the Task 5(a) comparison (smaller, faster, different family)
 # qwen3b  : cheap "router" model for simple turns (Task 5(b) optimisation)
+def _model_ref(env_var: str, hub_id: str) -> str:
+    """Local folder from the env var if it exists, else the Hugging Face hub id (downloaded on first use)."""
+    path = os.environ.get(env_var, "").strip()
+    return path if path and os.path.isdir(path) else hub_id
+
+
 MODELS = {
-    "qwen7b": {"provider": "local", "name": os.environ.get("QWEN7B_PATH", "Qwen/Qwen2.5-7B-Instruct"),
+    "qwen7b": {"provider": "local", "name": _model_ref("QWEN7B_PATH", "Qwen/Qwen2.5-7B-Instruct"),
                "dtype": "bfloat16", "gpu_hour_usd": None},
-    "llama3b": {"provider": "local", "name": os.environ.get("LLAMA3B_PATH", "meta-llama/Llama-3.2-3B-Instruct"),
+    "llama3b": {"provider": "local", "name": _model_ref("LLAMA3B_PATH", "meta-llama/Llama-3.2-3B-Instruct"),
                 "dtype": "bfloat16", "gpu_hour_usd": None},
-    "qwen3b": {"provider": "local", "name": os.environ.get("QWEN3B_PATH", "Qwen/Qwen2.5-3B-Instruct"),
+    "qwen3b": {"provider": "local", "name": _model_ref("QWEN3B_PATH", "Qwen/Qwen2.5-3B-Instruct"),
                "dtype": "bfloat16", "gpu_hour_usd": None},
 }
 DEFAULT_MODEL = "qwen7b"
 EMBEDDING_MODEL = os.environ.get("EMBED_PATH", "sentence-transformers/all-MiniLM-L6-v2")
-DEVICE = os.environ.get("SERVICEMATE_DEVICE", "cuda")   # "cuda" | "cpu"
+DEVICE = os.environ.get("SERVICEMATE_DEVICE", "cuda").strip().lower()   # "cuda" | "cpu"
+if DEVICE == "gpu":                                     # common alias; torch only knows "cuda"
+    DEVICE = "cuda"
 SEED = 1234                                             # reproducible sampling
 
 CONTEXT_LIMIT = 3000      # Task 6: whole prompt + reply reserve
