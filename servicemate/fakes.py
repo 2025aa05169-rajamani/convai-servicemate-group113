@@ -75,22 +75,28 @@ class ListLog:
 
 
 class FakeRuleRepo:
-    """Stub for the read lookups M2's validators need (validators.RuleRepo). Customer-scoped:
-    someone else's id returns None, like an unknown id."""
+    """Stub with the read lookups M2's validators need (validators.RuleRepo); same method names and
+    row keys as M1's db/repo.Repo. Customer-scoped: someone else's id returns None, like an unknown id."""
 
     def __init__(self, appliances: dict[str, dict] | None = None, visits: dict[str, dict] | None = None):
         self.appliances = appliances or {}     # appliance_id -> {"customer_id", "type", ...}
-        self.visits = visits or {}             # visit_id -> {"customer_id", "appliance_id", "status", "date", "window"}
+        self.visits = visits or {}             # visit_id -> {"customer_id", "appliance_id", "status", "date", "time_window"}
 
     def get_appliance(self, customer_id, appliance_id):
         a = self.appliances.get(appliance_id)
-        return a if a and a["customer_id"] == customer_id else None
+        return {"appliance_id": appliance_id, **a} if a and a["customer_id"] == customer_id else None
+
+    def list_appliances(self, customer_id):
+        return [{"appliance_id": aid, **a} for aid, a in self.appliances.items() if a["customer_id"] == customer_id]
 
     def get_visit(self, customer_id, visit_id):
         v = self.visits.get(visit_id)
         return {"visit_id": visit_id, **v} if v and v["customer_id"] == customer_id else None
 
-    def active_visit_for(self, customer_id, appliance_id):
+    def list_visits(self, customer_id):
+        return [{"visit_id": vid, **v} for vid, v in self.visits.items() if v["customer_id"] == customer_id]
+
+    def active_visit_for_appliance(self, customer_id, appliance_id):
         for vid, v in self.visits.items():
             if (v["customer_id"] == customer_id and v["appliance_id"] == appliance_id
                     and v.get("status") in ("scheduled", "booked", "confirmed")):

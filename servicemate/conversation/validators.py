@@ -13,6 +13,7 @@ The tools layer (M1) enforces the same business rules again at execution time. T
 earlier, at parse time, so the assistant asks or refuses before planning any tool calls.
 """
 import json
+import re
 from datetime import date, datetime, time, timedelta
 from typing import Protocol
 
@@ -58,16 +59,41 @@ def error_codes(errors: list[str]) -> list[str]:
 
 
 class RuleRepo(Protocol):
-    """Read access the validators need. Every lookup is scoped to the customer: an id that exists
-    but belongs to someone else returns None, exactly like an unknown id (no data leak).
-
-    Proposed for M1's db/repo.py (and for contracts.py once agreed). Visit dicts carry at least
-    visit_id, appliance_id, status, date (YYYY-MM-DD) and window, or a `start` ISO datetime.
-    """
+    """Read access the validators need; M1's db/repo.Repo satisfies it as is. Every lookup is scoped
+    to the customer: an id that exists but belongs to someone else returns None, exactly like an
+    unknown id (no data leak). Visit dicts carry visit_id, appliance_id, status, date (YYYY-MM-DD)
+    and time_window; appliance dicts carry appliance_id and type."""
 
     def get_appliance(self, customer_id: str, appliance_id: str) -> dict | None: ...
+    def list_appliances(self, customer_id: str) -> list[dict]: ...
     def get_visit(self, customer_id: str, visit_id: str) -> dict | None: ...
-    def active_visit_for(self, customer_id: str, appliance_id: str) -> dict | None: ...
+    def active_visit_for_appliance(self, customer_id: str, appliance_id: str) -> dict | None: ...
+
+
+# "my washing machine" -> the customer's washer. Keys are the appliance types used in the DB.
+APPLIANCE_SYNONYMS = {
+    "washer": ("washer", "washing machine", "washing-machine", "laundry machine"),
+    "fridge": ("fridge", "refrigerator", "freezer", "cold box"),
+    "ac": ("ac", "a/c", "air conditioner", "air conditioning", "aircon"),
+    "oven": ("oven", "stove", "cooker"),
+    "dishwasher": ("dishwasher", "dish washer"),
+}
+_ID_LIKE = re.compile(r"^[A-Za-z]{1,3}-?\d+$")
+
+
+def resolve_appliance(repo: RuleRepo, customer_id: str, value: str) -> tuple[str | None, bool]:
+    """Map a model's appliance value to one of the customer's appliance IDs.
+    Returns (appliance_id or None, looks_like_id). A type word ("oven", "washing machine") resolves
+    only when the customer owns exactly one appliance of that type; otherwise None (ask the user)."""
+    if repo.get_appliance(customer_id, value) is not None:
+        return value, True
+    if _ID_LIKE.match(value.strip()):
+        return None, True
+    text = value.strip().lower()
+    types = {t for t, words in APPLIANCE_SYNONYMS.items()
+             if any(re.search(rf"\b{re.escape(w)}\b", text) for w in words)}
+    owned = [a for a in repo.list_appliances(customer_id) if (a.get("type") or "").lower() in types]
+    return (owned[0]["appliance_id"] if len(owned) == 1 else None), False
 
 
 # ------------------------------------------------------------------------------ format
@@ -109,17 +135,34 @@ def _visit_start(visit: dict) -> datetime | None:
         return datetime.fromisoformat(visit["start"])
     if visit.get("date"):
         return datetime.combine(date.fromisoformat(visit["date"]),
-                                WINDOW_START.get(visit.get("window") or "", time(0)))
+                                WINDOW_START.get(visit.get("time_window") or visit.get("window") or "", time(0)))
     return None
 
 
 def validate_business_rules(parsed: TurnParse, customer_id: str, repo: RuleRepo,
                             today: date | datetime) -> list[str]:
     """Return the list of violations (empty = OK). `today` should be config.now() (a datetime);
-    a plain date is treated as midnight, which only matters for the 24-hour rule."""
+    a plain date is treated as midnight, which only matters for the 24-hour rule.
+
+    Side effect (normalisation, not a violation): an appliance given as a type word is replaced by
+    the customer's appliance ID when exactly one matches; otherwise it is set to null, and then a
+    required appliance becomes a missing slot that the user is asked for."""
     now = _as_datetime(today)
     s = parsed.slots
     errors: list[str] = []
+
+    # Appliance: an ID on this account, a type word we can resolve, or unknown.
+    appliance_unknown = False
+    if s.appliance_id:
+        resolved, id_like = resolve_appliance(repo, customer_id, s.appliance_id)
+        if resolved:
+            s.appliance_id = resolved
+        elif id_like:
+            appliance_unknown = True               # unknown and someone else's look the same
+        else:
+            s.appliance_id = None
+            if "appliance_id" in REQUIRED_SLOTS.get(parsed.intent, ()) and "appliance_id" not in parsed.missing_slots:
+                parsed.missing_slots.append("appliance_id")
 
     # Missing slots must agree with the slots: the model must ask, not guess, and not ask twice.
     filled = s.filled()
@@ -144,17 +187,17 @@ def validate_business_rules(parsed: TurnParse, customer_id: str, repo: RuleRepo,
             errors.append(Violation("DATE_TOO_FAR", f"date {s.date} is after the last bookable day {last}",
                                     date=s.date, last=last.isoformat()))
 
-    # Ownership: unknown and someone else's look the same.
-    if s.appliance_id and repo.get_appliance(customer_id, s.appliance_id) is None:
+    if appliance_unknown:
         errors.append(Violation("APPLIANCE_NOT_FOUND", f"appliance {s.appliance_id} is not on this account",
                                 appliance_id=s.appliance_id))
     elif s.appliance_id and parsed.intent == "book_visit":
-        active = repo.active_visit_for(customer_id, s.appliance_id)
+        active = repo.active_visit_for_appliance(customer_id, s.appliance_id)
         if active:
             errors.append(Violation("ACTIVE_VISIT_EXISTS",
                                     f"appliance {s.appliance_id} already has active visit {active.get('visit_id')}",
                                     appliance_id=s.appliance_id, visit_id=active.get("visit_id"),
-                                    date=active.get("date"), window=active.get("window")))
+                                    date=active.get("date"),
+                                    window=active.get("time_window") or active.get("window")))
 
     if s.visit_id:
         visit = repo.get_visit(customer_id, s.visit_id)
