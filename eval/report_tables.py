@@ -119,6 +119,19 @@ def p(values: list[float], q: float) -> float | None:
 
 
 # ==================================================================================== per-run metrics
+def react_steps(run: Run) -> list[int]:
+    """Steps per agent run. The agent logs react_stop only when it fails or hits a limit, so a normal
+    finish (final answer, or a proposal awaiting confirmation) is counted from its react_step events."""
+    steps: dict[str, int] = {}
+    for e in run.of("react_step"):
+        if e.get("agent_run_id") and e.get("step") is not None:
+            steps[e["agent_run_id"]] = max(steps.get(e["agent_run_id"], 0), e["step"])
+    for e in run.of("react_stop"):
+        if e.get("agent_run_id") and e.get("steps") is not None:
+            steps[e["agent_run_id"]] = max(steps.get(e["agent_run_id"], 0), e["steps"])
+    return list(steps.values())
+
+
 def run_metrics(run: Run, runs: dict[str, Run] | None = None) -> dict:
     cases = run.of("case_result")
     hard = [c for c in cases if c.get("hard")]
@@ -147,7 +160,7 @@ def run_metrics(run: Run, runs: dict[str, Run] | None = None) -> dict:
         "budget_cuts": sum(len(b.get("cuts") or []) for b in run.of("budget")),
         "verified": len(verify), "unsupported": len(unsupported),
         "reached": sum(not v.get("enforced", True) for v in unsupported),
-        "react_steps": [s.get("steps") for s in run.of("react_stop") if s.get("steps") is not None],
+        "react_steps": react_steps(run),
         "step_limit": sum(s.get("status") == "step_limit" for s in run.of("react_stop")),
         **measure(llm, turns),
     }

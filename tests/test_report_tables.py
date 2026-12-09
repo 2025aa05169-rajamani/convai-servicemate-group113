@@ -105,3 +105,13 @@ def test_tables_without_data_are_skipped(runs, tmp_path):
     R.main([FIXTURE, "--out", str(tmp_path)])
     assert sorted(os.listdir(tmp_path)) == sorted(f"{n}.md" for n in R.TABLES)   # 5b skipped: no runs given
     assert (tmp_path / "6_cap_and_verifier.md").read_text().startswith("<!-- generated")
+
+
+def test_react_steps_count_normal_finishes_from_step_events():
+    """The agent logs react_stop only on failures and limits; on the first Colab run every agent run
+    finished normally, so 'ReAct steps' came out empty. Steps now come from react_step as well."""
+    step = lambda rid, n: {"event": "react_step", "agent_run_id": rid, "step": n}   # noqa: E731
+    run = R.Run("r", {}, [step("a", 1), step("a", 2), step("a", 3), step("b", 1),
+                          {"event": "react_stop", "agent_run_id": "c", "status": "step_limit", "steps": 6},
+                          step("c", 5)])
+    assert sorted(R.react_steps(run)) == [1, 3, 6]
