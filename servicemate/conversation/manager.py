@@ -48,9 +48,12 @@ PARSE_HINT = (  # TODO[M2]: replace with the tuned prompt/few-shot examples (sys
     "Describe the customer's latest message as ONE JSON object: "
     '{"intent": one of [check_warranty, book_visit, cancel_visit, reschedule, visit_status, memory_query, '
     "memory_update, forget, faq, out_of_scope, confirm_yes, confirm_no, chitchat], "
-    '"slots": {"appliance_id": null, "date": null (YYYY-MM-DD), "time_window": null (morning|afternoon|evening), '
+    '"slots": {"appliance_id": null, "date": null, "time_window": null, '
     '"visit_id": null, "issue": null}, "missing_slots": [], "secondary_intents": [], '
     '"memory_candidates": [{"key": "", "value": "", "category": "preference|event|profile"}], "needs_agent": false}. '
+    "Slot rules: date must be YYYY-MM-DD; time_window is morning, afternoon or evening; appliance_id is the "
+    "customer's appliance (an ID like A-2001, or the appliance type such as oven if no ID is given). "
+    "Output only the JSON object, no comments, no extra text. "
     "Today is {today}. Use null for anything the customer did not say - never guess.")
 
 _TAIL = (r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm|"
@@ -230,7 +233,7 @@ class ConversationManager:
             return (parsed, "") if parsed is not None and not errors else (None, "; ".join(errors) or "invalid")
         obj = parse_json_object(raw)
         if obj is None:
-            return None, "not a JSON object"
+            return None, "not a JSON object: " + repr((raw or "")[:200])
         try:
             return TurnParse.model_validate(obj), ""
         except Exception as e:  # noqa: BLE001
