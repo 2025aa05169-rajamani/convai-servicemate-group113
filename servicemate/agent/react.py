@@ -4,7 +4,8 @@ Stopping rules: final answer | awaiting customer confirmation | max steps | time
 repeated identical call (twice) | 3 consecutive tool errors | infrastructure error (TIMEOUT/DB_ERROR) |
 2 unparseable model outputs.
 Early-final check: a final answer that skips the step the request needs (no proposal after slots were found;
-no visit lookup for a status question with a known visit id) is sent back once with an instruction.
+no visit lookup for a status question with a known visit id; no history lookup for a past-repairs question
+about a known appliance) is sent back with an instruction, at most once per kind of missing step.
 Error adaptation: a failed call yields an observation with a hint; repeating the identical (tool, args)
 is refused without being executed. The loop can only call read and propose_* tools; real changes are made
 by the manager after the customer confirms.
@@ -34,6 +35,11 @@ REACT_INSTRUCTIONS = (
     "for it in final."
 )
 _VISIT_ID = re.compile(r"\bV-\d{3,}\b")
+_APPLIANCE_ID = re.compile(r"\bA-\d{3,}\b")
+# "has that washer been repaired by you before?", "any past repairs?", "its service history"
+_HISTORY_ASK = re.compile(r"\b(?:repair|servic|fix|work)\w*\b.{0,40}\b(?:before|previously|in the past|earlier)\b|"
+                          r"\b(?:past|previous|earlier|prior)\s+(?:repairs?|visits?|services?|work)\b|"
+                          r"\b(?:repair|service|visit)\s+history\b", re.I)
 _PROPOSE_FOR = {"book_visit": ("propose_booking", "slot_id"), "reschedule": ("propose_reschedule", "new_slot_id")}
 HONEST_FAILURE = "I'm sorry - I couldn't complete that just now. Nothing was changed. Please try again shortly."
 
@@ -72,7 +78,8 @@ class RunContext:
     stop_reason: str = ""
     pending_token: str | None = None
     tool_names: list = field(default_factory=list)      # tool of each entry in tool_results
-    nudged: bool = False                                 # the early-final check has been used
+    nudged: bool = False                                 # kept so checkpoints written by #40 still load
+    nudges: list = field(default_factory=list)           # kinds of early final already sent back
 
 
 class ReActAgent:
@@ -130,8 +137,9 @@ class ReActAgent:
                 self._checkpoint(ctx, "running")
                 continue
 
-            if "final" in action and not ctx.nudged and (hint := self._early_final(ctx)):
-                ctx.nudged = True                             # once per run: the next final stands
+            if "final" in action and (found := self._early_final(ctx)):
+                ctx.nudges.append(found[0])                   # once per kind: the next such final stands
+                hint = found[1]
                 self._log_step(ctx, "early_final", res, "nudged")
                 ctx.scratchpad += [{"role": "assistant", "content": res.text[:300]},
                                    {"role": "user", "content": "Observation: " + hint}]
@@ -184,27 +192,35 @@ class ReActAgent:
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
-    def _early_final(ctx: RunContext) -> str:
-        """The instruction for a final answer that skips the step the request needs, else ''.
+    def _early_final(ctx: RunContext) -> tuple[str, str] | None:
+        """(kind, instruction) for a final answer that skips the step the request needs, else None.
 
         Seen with qwen3b on Colab: after check_availability found slots it asked the customer to "confirm one of
         these slots" without proposing (RC-03), and it answered "when is my visit?" without get_visit_status
-        although the visit id was known (RC-06). A final that asks for a missing detail, or follows a failed or
-        empty lookup, is not sent back."""
+        although the visit id was known, and claimed "never repaired" without looking at the washer's history
+        (RC-06). A final that asks for a missing detail, or follows a failed or empty lookup, is not sent back,
+        and each kind is sent back once."""
         intents = ctx.intent.split("+")
         done = list(zip(ctx.tool_names, ctx.tool_results))
         for intent, (tool, slot_arg) in _PROPOSE_FOR.items():
             if intent not in intents or any(n.startswith("propose_") for n, _ in done):
                 continue
-            if any(n == "check_availability" and r.get("ok") and r.get("data", {}).get("slots") for n, r in done):
-                return (f"nothing is booked or changed yet. Call {tool} with one {slot_arg} from the "
-                        "check_availability result; the customer is asked to confirm after that.")
-        if "visit_status" in intents and "get_visit_status" not in ctx.tool_names:
-            ids = _VISIT_ID.findall(ctx.state_summary)
-            if ids:
-                return (f"you have not checked the visit yet. Call get_visit_status with visit_id {ids[0]} "
-                        "before answering.")
-        return ""
+            if "propose" not in ctx.nudges and any(n == "check_availability" and r.get("ok")
+                                                   and r.get("data", {}).get("slots") for n, r in done):
+                return "propose", (f"nothing is booked or changed yet. Call {tool} with one {slot_arg} from the "
+                                   "check_availability result; the customer is asked to confirm after that.")
+        if "visit_status" not in intents:
+            return None
+        ids = _VISIT_ID.findall(ctx.state_summary)
+        if "status" not in ctx.nudges and ids and "get_visit_status" not in ctx.tool_names:
+            return "status", (f"you have not checked the visit yet. Call get_visit_status with visit_id {ids[0]} "
+                              "before answering.")
+        apps = _APPLIANCE_ID.findall(ctx.state_summary)
+        if "history" not in ctx.nudges and apps and _HISTORY_ASK.search(ctx.user_text) \
+                and "get_visit_history" not in ctx.tool_names:
+            return "history", (f"you have not checked the repair history yet. Call get_visit_history with "
+                               f"appliance_id {apps[0]} before answering whether it was repaired before.")
+        return None
 
     def _stop(self, ctx: RunContext, status: str, reason: str, text: str = "") -> AgentResult:
         ctx.stop_reason, ctx.final_text = reason, text or ctx.final_text

@@ -155,3 +155,32 @@ def test_status_answer_without_a_known_visit_id_stands(registry, log):
     llm = FakeLLM([json.dumps({"final": "Which visit do you mean? Please give the visit ID."})])
     r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is my visit?")
     assert r.status == "done" and r.steps == 1
+
+
+def test_history_question_without_a_history_lookup_is_sent_back(registry, log):
+    """Colab run 8, RC-06: after get_visit_status the agent said 'never repaired' without any history lookup."""
+    llm = FakeLLM([act("get_visit_status", visit_id="V-5001"),
+                   json.dumps({"final": "Visit V-5001 is booked. It hasn't been repaired before."}),
+                   act("get_visit_history", appliance_id="A-1002"),
+                   json.dumps({"final": "Visit V-5001 is booked. No earlier repairs on record."})])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None,
+                                          user_text="When is my visit, and has it been repaired before?",
+                                          state_summary='known_details={"visit_id": "V-5001", "appliance_id": "A-1002"}')
+    assert r.status == "done" and "No earlier repairs" in r.final_text
+    assert len(tool_calls(log, "get_visit_history")) == 1 and r.steps == 4
+
+
+def test_each_kind_of_early_final_is_sent_back_once(registry, log):
+    early = json.dumps({"final": "Your visit is on Monday and it was never repaired."})
+    llm = FakeLLM([early, early, early])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is it, and repaired before?",
+                                          state_summary='{"visit_id": "V-5001", "appliance_id": "A-1002"}')
+    assert r.status == "done" and r.steps == 3                     # status, then history, then it stands
+    assert [s for s in steps(log) if s[0] == "early_final"] == [("early_final", "nudged")] * 2
+
+
+def test_history_is_not_asked_for_without_a_history_question(registry, log):
+    llm = FakeLLM([act("get_visit_status", visit_id="V-5001"), json.dumps({"final": "Visit V-5001 is booked."})])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is my visit?",
+                                          state_summary='{"visit_id": "V-5001", "appliance_id": "A-1002"}')
+    assert r.status == "done" and r.steps == 2

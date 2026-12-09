@@ -84,3 +84,18 @@ def test_warranty_states(tools, appliance, in_warranty):
 def test_ms06_customer_has_exactly_one_oven(tools):
     res = call(tools, "get_customer_appliances", "C-1004")
     assert [a["appliance_id"] for a in res.data["appliances"] if a["type"] == "oven"] == ["A-2009"]
+
+
+def test_rc06_visit_history_shows_the_washers_past_repair(tools):
+    """RC-06: "has that washer been repaired by you before?" - V-3003, completed 2026-11-20, bearing replaced."""
+    h = call(tools, "get_visit_history", "C-1001", appliance_id="A-2001")
+    assert h.ok and h.data["appliance_id"] == "A-2001"
+    done = [v for v in h.data["visits"] if v["status"] == "completed"]
+    assert [(v["visit_id"], v["date"]) for v in done] == [("V-3003", "2026-11-20")]
+    assert "bearing" in done[0]["issue"]
+
+
+def test_visit_history_only_for_the_customers_own_appliance(tools):
+    assert call(tools, "get_visit_history", "C-1001", appliance_id="A-2003").error_code == "NOT_OWNER"
+    fridge = call(tools, "get_visit_history", "C-1001", appliance_id="A-2002")      # one booked visit, no repairs
+    assert fridge.ok and [v["status"] for v in fridge.data["visits"]] == ["booked"]
