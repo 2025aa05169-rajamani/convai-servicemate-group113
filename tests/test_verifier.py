@@ -2,7 +2,7 @@
 import json
 
 from servicemate.agent.react import ReActAgent
-from servicemate.agent.verifier import SAFE_NO_CHANGE, Verifier, extract_claims
+from servicemate.agent.verifier import SAFE_NO_CHANGE, SAFE_UNCHECKED, Verifier, extract_claims
 from servicemate.contracts import ToolResult
 from servicemate.conversation.manager import ConversationManager
 from servicemate.fakes import FakeBudget, FakeLLM, FakeMemory
@@ -85,6 +85,31 @@ def test_warranty_claims_must_match_the_warranty_check():
     assert v.check_reply("Your washer is under warranty.", [IN_WARRANTY, OUT_OF_WARRANTY])[0]
 
 
+# ------------------------------------------------------------------ the fallback reply
+BAD_ARGS = ToolResult(ok=False, error_code="BAD_ARGS", error="unexpected argument(s): ['visit_id: ']")
+APPLIANCES = ToolResult(ok=True, data={"appliances": [{"appliance_id": "A-2001", "type": "washer"}]})
+
+
+def test_blocked_answer_to_a_question_hides_internal_errors_and_does_not_talk_about_changes():
+    """RC-06 on Colab: the status lookup failed on a malformed argument name, the reply was blocked, and
+    the customer saw the raw validator message plus 'I can't confirm that any change has been made'."""
+    ok, safe = Verifier().check_reply("Your washer visit V-3007 is booked for 2026-12-14.",
+                                      [BAD_ARGS, APPLIANCES], write=False)
+    assert not ok
+    assert safe == "I couldn't check that just now: something went wrong on my side. " + SAFE_UNCHECKED
+    assert "unexpected argument" not in safe and "change" not in safe
+
+
+def test_fallback_states_internal_failures_in_plain_words_and_keeps_rule_messages():
+    timeout = ToolResult(ok=False, error_code="TIMEOUT", error="TIMEOUT: the booking system is not responding.")
+    crash = ToolResult(ok=False, error_code="DB_ERROR", error="Internal error (KeyError).")
+    rule = ToolResult(ok=False, error_code="NO_SLOTS", error="No free slots on 2026-12-14.")
+    safe = Verifier().check_reply("I have booked your visit.", [timeout, crash, rule])[1]
+    assert safe.startswith("I couldn't complete that: the booking system isn't responding right now; "
+                           "the booking system is unavailable right now; No free slots on 2026-12-14.")
+    assert "TIMEOUT:" not in safe and "KeyError" not in safe and safe.endswith(SAFE_NO_CHANGE)
+
+
 # ------------------------------------------------------------------ logging + manager wiring
 def test_verify_event_passes_strict_schema(tmp_path):
     tel = Telemetry("v1", str(tmp_path), strict=True)
@@ -115,3 +140,16 @@ def test_manager_enforces_with_improvements_and_only_logs_without(registry, repo
     verify = [r for r in map(json.loads, open(tel.path)) if r["event"] == "verify"]
     assert [(r["enforced"], r["passed"], r["session_id"]) for r in verify] == [(True, False, "S1"),
                                                                                 (False, False, "S2")]
+
+
+def test_manager_marks_a_status_question_as_not_a_change(registry, log, repo):
+    script = [json.dumps({"intent": "visit_status", "slots": {"visit_id": "V-5001"}, "missing_slots": [],
+                          "secondary_intents": [], "memory_candidates": [], "needs_agent": True}),
+              json.dumps({"action": "get_visit_status", "args": {"visit_id: ": "V-5001"}}),
+              json.dumps({"final": "Your visit V-5001 is booked for 2026-12-01."})]
+    llm = FakeLLM(script)
+    mgr = ConversationManager(llm, repo, registry, ReActAgent(llm, registry, log), FakeMemory(), FakeBudget(),
+                              Verifier(), log, {})
+    reply = mgr.handle_turn("C-1001", "S1", "When is my fridge visit?")["reply"]
+    assert reply.startswith("I couldn't check that just now") and "unexpected argument" not in reply
+    assert SAFE_NO_CHANGE not in reply

@@ -46,6 +46,7 @@ _TAIL = (r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm|
 YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|proceed|do it|please do|"
                     r"sounds good)" + _TAIL, re.I)
 NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
+WRITE_INTENTS = {"book_visit", "cancel_visit", "reschedule"}   # turns that ask for a change to a booking
 FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
 
 
@@ -282,7 +283,9 @@ class ConversationManager:
             return tr.data["confirm_text"]                          # grounded text from the tool
         if result.status == "done":
             dup = next((r for r in result.tool_results if r.duplicate and r.data.get("done_text")), None)
-            reply = dup.data["done_text"] if dup else self._verify(result.final_text, result.tool_results)
+            write = any(i in WRITE_INTENTS for i in intents)
+            reply = dup.data["done_text"] if dup else self._verify(result.final_text, result.tool_results,
+                                                                    write=write)
             state.move_to(Stage.COLLECTING if reply.rstrip().endswith("?") else Stage.IDLE)
             if state.stage == Stage.IDLE:
                 self._clear_slots(state)
@@ -380,11 +383,13 @@ class ConversationManager:
         res = self.llm.chat(self.pb.build_prompt(parts)[0], **gen_kwargs("reply"))
         return self._verify(res.text, [])
 
-    def _verify(self, reply: str, tool_results: list[ToolResult]) -> str:
+    def _verify(self, reply: str, tool_results: list[ToolResult], *, write: bool = True) -> str:
         """Grounding check (M4's verifier). With improvements off it still runs and logs (enforced=False),
-        so the false-success rate can be compared on/off, but the raw reply is returned."""
+        so the false-success rate can be compared on/off, but the raw reply is returned.
+        write=False for a turn that only asked a question, so a blocked reply doesn't talk about changes."""
         ctx = {k: v for k, v in (getattr(self.registry, "log_ctx", None) or {}).items() if v is not None}
-        ok, safe = self.verifier.check_reply(reply, tool_results, enforced=self.use_improvements, **ctx)
+        ok, safe = self.verifier.check_reply(reply, tool_results, enforced=self.use_improvements, write=write,
+                                             **ctx)
         return reply if ok or not self.use_improvements else safe
 
     @staticmethod
