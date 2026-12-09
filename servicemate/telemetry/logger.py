@@ -5,6 +5,8 @@ One JSON object per line in logs/run_<run_id>.jsonl. Three guarantees:
 1. Schema: every event type has required fields (EVENT_SCHEMA). A missing field or an unknown
    event raises in strict mode (tests, SERVICEMATE_LOG_STRICT=1) and is otherwise written with a
    `schema_errors` field, so a logging slip never crashes a customer's turn but is still visible.
+   `ts`, `run_id` and `event` always come from the logger; a caller field with one of those names
+   is kept as `caller_<name>` and flagged the same way.
 2. Privacy (Task 4d): the main log never holds personal details.
    - `customer_id` is replaced by `customer_pseudo` (HMAC with LOG_PSEUDONYM_SECRET);
      customer ids inside any string become `cust:<pseudo>` as well.
@@ -44,6 +46,13 @@ EVENT_SCHEMA: dict[str, tuple[str, ...]] = {
     "case_result": ("case_id", "passed", "checks"),
     "parse_run": ("model", "prompt_version", "method"),      # M2's parse benchmark
     "parse_case": ("case_id",),
+    # M1's ReAct loop (agent/react.py); agent_run_id is the checkpoint id, run_id stays the eval run
+    "react_step": ("agent_run_id", "step", "action", "outcome", "tokens_in", "tokens_out"),
+    "react_stop": ("agent_run_id", "status", "reason", "steps", "tokens"),
+    "react_resume": ("agent_run_id", "step", "status"),
+    # M1's conversation manager
+    "turn_error": ("session_id", "turn", "error"),
+    "parse_failed": ("session_id", "error"),
 }
 
 # Free-text fields: never stored in the main log (hash + length instead).
@@ -143,6 +152,9 @@ class Telemetry:
     def log(self, event: str, **fields) -> dict:
         """Write one event. Returns the record as written (useful in tests)."""
         fields = {**self.context, **fields}
+        clashes = [k for k in COMMON if k in fields]     # ts/run_id/event belong to the logger
+        for k in clashes:
+            fields[f"caller_{k}"] = fields.pop(k)
         if "customer_id" in fields:
             cid = fields.pop("customer_id")
             fields.setdefault("customer_pseudo", self.pseudonym(cid) if cid else None)
@@ -153,7 +165,7 @@ class Telemetry:
             fields[f"{k}_chars"] = len(v) if isinstance(v, str) else len(json.dumps(v, default=str))
 
         rec = {"ts": round(time.time(), 3), "run_id": self.run_id, "event": event, **self.scrub(fields)}
-        problems = self.check(rec)
+        problems = [f"reserved field {k!r} (kept as 'caller_{k}')" for k in clashes] + self.check(rec)
         if problems:
             if self.strict:
                 raise SchemaError(f"{event}: {'; '.join(problems)}")
