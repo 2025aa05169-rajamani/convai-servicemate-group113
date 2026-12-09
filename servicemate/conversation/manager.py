@@ -14,7 +14,7 @@ import json
 import re
 import time
 from dataclasses import asdict, is_dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 
 from servicemate import config
@@ -22,6 +22,7 @@ from servicemate.agent.common import parse_json_object, simple_build
 from servicemate.contracts import ToolResult
 from servicemate.conversation.schema import TurnParse
 from servicemate.conversation.state import ConversationState, PendingAction, Stage
+from servicemate.memory.short_term import SlidingWindow
 from servicemate.tools.registry import TRANSIENT_CODES
 
 REQUIRED_SLOTS = {
@@ -52,7 +53,8 @@ PARSE_HINT = (  # TODO[M2]: replace with the tuned prompt/few-shot examples (sys
     '"memory_candidates": [{"key": "", "value": "", "category": "preference|event|profile"}], "needs_agent": false}. '
     "Today is {today}. Use null for anything the customer did not say - never guess.")
 
-_TAIL = r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm))*[\s.!]*$"
+_TAIL = (r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm|"
+         r"(?:remember|save|update|store|note) (?:it|that|this)))*[\s.!]*$")
 YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|proceed|do it|please do|"
                     r"sounds good)" + _TAIL, re.I)
 NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
@@ -86,7 +88,7 @@ class _SafeBudget:
     def build_prompt(self, parts: dict):
         try:
             msgs, report = self.budget.build_prompt(parts)
-        except (NotImplementedError, AttributeError):   # TODO[M3]: fallback disappears once budget.py is done
+        except (NotImplementedError, AttributeError):   # no budget manager given (e.g. unit tests with fakes)
             return simple_build(parts), None
         self.last_report = report
         return msgs, report
@@ -94,13 +96,13 @@ class _SafeBudget:
 
 class ConversationManager:
     def __init__(self, llm, repo, registry, agent, memory, budget, verifier, telemetry, prompts,
-                 validator=None, baseline=None, use_baseline: bool = False, now_fn=None):
+                 validator=None, baseline=None, use_baseline: bool = False, now_fn=None, short_term=None):
         self.llm, self.repo, self.registry, self.agent = llm, repo, registry, agent
         self.memory, self.verifier, self.telemetry, self.prompts = memory, verifier, telemetry, prompts
         self.validator, self.baseline, self.use_baseline = validator, baseline, use_baseline
         self.now_fn = now_fn or getattr(registry, "now_fn", config.now)    # one clock for tools and manager
         self.pb = _SafeBudget(budget)
-        self._history: dict[str, list[dict]] = {}     # TODO[M3]: replace with ShortTermMemory strategies
+        self.short_term = short_term or SlidingWindow(k=6)    # Task 4b: SlidingWindow or RollingSummary
         self._turn_results: list[ToolResult] = []
 
     # ================================================================== entry point
@@ -108,7 +110,7 @@ class ConversationManager:
         """Returns {"reply", "budget_report", "state", "route", "tool_results"}."""
         t0 = time.perf_counter()
         now = self.now_fn()
-        state = self._load_state(customer_id, session_id, now)
+        state = ConversationState.load(self.repo, customer_id, session_id, now)
         state.turn_no += 1
         self.registry.log_ctx = {"session_id": session_id, "turn": state.turn_no, "case_id": case_id}
         self.pb.last_report, self._turn_results = None, []
@@ -121,11 +123,12 @@ class ConversationManager:
             self.telemetry.log("turn_error", session_id=session_id, turn=state.turn_no, error=type(e).__name__)
             reply, route = GENERIC_ERROR, "error"
 
-        self._history.setdefault(session_id, []).extend(
-            [{"role": "user", "content": user_text}, {"role": "assistant", "content": reply}])
-        state.last_tool_results = [asdict(r) for r in self._turn_results][-3:]
-        self._save_state(state, now)
         report = _as_dict(self.pb.last_report)
+        if any(c.get("part") == "user" for c in report.get("cuts", [])):
+            reply = "Your message was very long, so I only read the first part. " + reply
+        state.add_turn(user_text, reply)
+        state.last_tool_results = [asdict(r) for r in self._turn_results][-3:]
+        state.save(self.repo, now)
         if report:
             self.telemetry.log("budget", session_id=session_id, turn=state.turn_no, case_id=case_id, **report)
         self.telemetry.log("turn", session_id=session_id, turn=state.turn_no, case_id=case_id, route=route,
@@ -152,7 +155,7 @@ class ConversationManager:
             return "There's nothing waiting for your confirmation right now.", "no_pending"
 
         memory = self._retrieve_memory(state.customer_id, user_text)
-        history = self._history.get(state.session_id, [])[-6:]          # TODO[M3]: strategy from 4(b)
+        history = self.short_term.build(state)
         parsed = self._parse(state, user_text, history, memory, now)
         if parsed is None:
             return prefix + "Sorry, I didn't quite get that. Could you rephrase it?", "parse_failed"
@@ -175,7 +178,7 @@ class ConversationManager:
             self._resolve_appliance(state)
             missing = [s for s in REQUIRED_SLOTS[intent] if not state.slots.get(s)]
             if missing:
-                state.stage = Stage.COLLECTING
+                state.move_to(Stage.COLLECTING)
                 return prefix + self._ask_for(state, intent, missing), "clarify"
             return prefix + self._run_agent(state, parsed, user_text, memory, history), "agent"
         return prefix + "Sorry, I can't help with that. I can check warranties and manage technician visits.", "fallback"
@@ -254,16 +257,16 @@ class ConversationManager:
             pend = self.repo.get_pending(tr.pending_token, state.customer_id)
             state.pending_action = PendingAction(tool=pend["tool"], args={}, token=tr.pending_token,
                                                  expires_at=pend["expires_at"])
-            state.stage = Stage.AWAITING_CONFIRM
+            state.move_to(Stage.AWAITING_CONFIRM)
             return tr.data["confirm_text"]                          # grounded text from the tool
         if result.status == "done":
             dup = next((r for r in result.tool_results if r.duplicate and r.data.get("done_text")), None)
             reply = dup.data["done_text"] if dup else self._verify(result.final_text, result.tool_results)
-            state.stage = Stage.COLLECTING if reply.rstrip().endswith("?") else Stage.IDLE
+            state.move_to(Stage.COLLECTING if reply.rstrip().endswith("?") else Stage.IDLE)
             if state.stage == Stage.IDLE:
                 self._clear_slots(state)
             return reply
-        state.stage = Stage.IDLE                                    # failed / step limit: honest, nothing changed
+        state.move_to(Stage.IDLE)                                   # failed / step limit: honest, nothing changed
         if result.status == "step_limit":
             return "I wasn't able to finish that - nothing was changed. Could you give me a bit more detail?"
         return result.final_text or "I'm sorry - I couldn't complete that. Nothing was changed."
@@ -271,26 +274,31 @@ class ConversationManager:
     # ================================================================== confirmed execution
     def _execute_pending(self, state, now, user_text: str) -> str:
         p = state.pending_action
+        state.move_to(Stage.EXECUTING)
         if p.tool == "memory_save":
             for item in p.args.get("items", []):
                 self.memory.upsert(state.customer_id, item["key"], item["value"],
                                    item.get("category", "preference"), consent=True)
-            state.pending_action, state.stage = None, Stage.IDLE
+            state.pending_action = None
+            state.move_to(Stage.IDLE)
             return "Okay, I've saved that."
         res = self.registry.call(p.tool, {}, customer_id=state.customer_id, confirmed_token=p.token)
         self._turn_results.append(res)
         if res.error_code in TRANSIENT_CODES:        # outcome unknown: keep the pending action; retry is idempotent
+            state.move_to(Stage.AWAITING_CONFIRM)
             return ("I couldn't complete that right now, and I can't be sure whether it went through. Reply "
                     "'yes' to try again (it will not create a duplicate) or 'no' to leave it.")
-        state.pending_action, state.stage = None, Stage.IDLE
+        state.pending_action = None
+        state.move_to(Stage.IDLE)
         if not res.ok:
             return f"I couldn't complete that: {res.error} No further change was made."
+        self._remember_visit(state, res)
         reply = res.data.get("done_text", "Done.")
         follow, follow_text = state.slots.pop("_followup", None), state.slots.pop("_followup_text", "")
         self._clear_slots(state)
         if follow and not res.duplicate:             # second part of a multi-ask request (e.g. cancel -> rebook)
             extra = self._run_agent(state, SimpleNamespace(intent=follow, secondary_intents=[]), follow_text,
-                                    [], self._history.get(state.session_id, [])[-6:],
+                                    [], self.short_term.build(state),
                                     note=f" Already completed: {reply} Now handle only the remaining part.")
             reply += " " + extra
         return reply
@@ -299,7 +307,11 @@ class ConversationManager:
         p = state.pending_action
         if p and p.tool != "memory_save":
             self.repo.set_pending_status(p.token, "withdrawn")
-        state.pending_action, state.stage = None, Stage.IDLE
+        if p and p.tool == "memory_save":                           # consent refused: keep no copy of the value
+            for item in p.args.get("items", []):
+                self._scrub(state, item["value"])
+        state.pending_action = None
+        state.move_to(Stage.IDLE)
         if clear_slots:
             self._clear_slots(state)
 
@@ -311,7 +323,7 @@ class ConversationManager:
     def _retrieve_memory(self, customer_id: str, query: str) -> list[dict]:
         try:
             return self.memory.retrieve(customer_id, query)
-        except NotImplementedError:                                 # TODO[M3]
+        except NotImplementedError:                                 # fake memory in some unit tests
             return []
 
     def _memory_turn(self, state, parsed, now) -> str:
@@ -322,15 +334,20 @@ class ConversationManager:
         if parsed.intent == "forget":
             if not items:
                 return "Which saved detail would you like me to forget?"
+            removed = []
             for c in items:
-                self.memory.forget(cid, c.key)
-            return "Done - I've forgotten: " + ", ".join(c.key for c in items) + "."
+                for row in self.memory.forget(cid, c.key, c.value) or []:
+                    self._scrub(state, row["value"])
+                    removed.append(row["key"].replace("_", " "))
+            if not removed:
+                return "I didn't have that saved, so there is nothing to forget."
+            return "Done - I've forgotten your " + ", ".join(removed) + " everywhere I had stored it."
         if not items:                                               # memory_update: ask consent before saving
             return "What would you like me to remember?"
         state.pending_action = PendingAction(
             tool="memory_save", args={"items": [c.model_dump() for c in items]}, token=f"mem-{state.turn_no}",
             expires_at=(now + timedelta(minutes=15)).isoformat())
-        state.stage = Stage.AWAITING_CONFIRM
+        state.move_to(Stage.AWAITING_CONFIRM)
         return "Shall I remember: " + "; ".join(f"{c.key} = {c.value}" for c in items) + "? (yes/no)"
 
     # ================================================================== replies
@@ -358,15 +375,16 @@ class ConversationManager:
         pend = f"; pending={state.pending_action.tool}" if state.pending_action else ""
         return f"stage={state.stage.value}; intent={state.intent}; known_details={json.dumps(known)}{pend}"
 
-    # ================================================================== persistence (TODO[M3]: use state.save/load)
-    def _load_state(self, customer_id: str, session_id: str, now) -> ConversationState:
-        row = self.repo.load_session(session_id, customer_id)
-        state = (ConversationState.model_validate_json(row["state_json"]) if row
-                 else ConversationState(customer_id=customer_id, session_id=session_id))
-        if state.pending_action and now > datetime.fromisoformat(state.pending_action.expires_at):
-            state.pending_action, state.stage = None, Stage.IDLE     # expired confirmation is void
-        return state
+    # ================================================================== memory helpers (M3)
+    def _remember_visit(self, state, res):
+        d = res.data
+        if hasattr(self.memory, "remember_event") and d.get("visit_id") and not res.duplicate:
+            text = f"{d['visit_id']} {d.get('status', '')} for {d.get('appliance_id', '')}"
+            if d.get("date"):
+                text += f" on {d['date']} ({d.get('time_window', '')})"
+            self.memory.remember_event(state.customer_id, "visit_" + d["visit_id"], text.strip(), state.session_id)
 
-    def _save_state(self, state, now):
-        self.repo.save_session(state.session_id, state.customer_id, state.model_dump_json(), state.turn_no,
-                               now.isoformat())
+    def _scrub(self, state, value: str):
+        state.scrub(value)
+        if hasattr(self.memory, "scrub"):
+            self.memory.scrub(state.customer_id, value)

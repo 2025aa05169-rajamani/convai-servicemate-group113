@@ -221,4 +221,48 @@ class Repo:
             c.execute("INSERT INTO state_history (session_id, turn, state_json) VALUES (?,?,?)",
                       (session_id, turn, state_json))
 
-    # TODO[M3]: memory CRUD (upsert_memory, delete_memory + embeddings + tombstone, list_memories)
+    # ------------------------------------------------------------------ long-term memory (M3)
+    def list_memories(self, customer_id: str) -> list[dict]:
+        return self._all("SELECT * FROM memories WHERE customer_id = ? ORDER BY category, key", (customer_id,))
+
+    def upsert_memory(self, customer_id: str, key: str, value: str, category: str, importance: float,
+                      session_id: str, now_iso: str):
+        with self.tx() as c:
+            c.execute("INSERT INTO memories (customer_id, key, value, category, importance, consent, created_at, "
+                      "updated_at, source_session) VALUES (?,?,?,?,?,1,?,?,?) "
+                      "ON CONFLICT (customer_id, key) DO UPDATE SET value=excluded.value, "
+                      "category=excluded.category, importance=excluded.importance, updated_at=excluded.updated_at, "
+                      "source_session=excluded.source_session",
+                      (customer_id, key, value, category, importance, now_iso, now_iso, session_id))
+            c.execute("DELETE FROM memory_embeddings WHERE customer_id = ? AND key = ?", (customer_id, key))
+
+    def delete_memory(self, customer_id: str, key: str, key_hash: str, now_iso: str):
+        with self.tx() as c:
+            c.execute("DELETE FROM memories WHERE customer_id = ? AND key = ?", (customer_id, key))
+            c.execute("DELETE FROM memory_embeddings WHERE customer_id = ? AND key = ?", (customer_id, key))
+            c.execute("INSERT INTO tombstones (customer_id, key_hash, created_at) VALUES (?,?,?)",
+                      (customer_id, key_hash, now_iso))
+
+    def save_embedding(self, customer_id: str, key: str, vector: list[float]):
+        with self.tx() as c:
+            c.execute("INSERT OR REPLACE INTO memory_embeddings (customer_id, key, vector) VALUES (?,?,?)",
+                      (customer_id, key, json.dumps(vector)))
+
+    def get_embeddings(self, customer_id: str) -> dict[str, list[float]]:
+        rows = self._all("SELECT key, vector FROM memory_embeddings WHERE customer_id = ?", (customer_id,))
+        return {r["key"]: json.loads(r["vector"]) for r in rows}
+
+    def scrub_sessions(self, customer_id: str, pattern) -> int:
+        """Replace a forgotten value in the saved conversation states of this customer."""
+        changed = 0
+        with self.tx() as c:
+            sessions = [r[0] for r in c.execute("SELECT session_id FROM sessions WHERE customer_id = ?",
+                                                (customer_id,))]
+            for sid in sessions:
+                for table, where in (("sessions", "session_id = ?"), ("state_history", "session_id = ?")):
+                    for row in c.execute(f"SELECT rowid, state_json FROM {table} WHERE {where}", (sid,)).fetchall():
+                        new = pattern.sub("[forgotten]", row[1])
+                        if new != row[1]:
+                            c.execute(f"UPDATE {table} SET state_json = ? WHERE rowid = ?", (new, row[0]))
+                            changed += 1
+        return changed
