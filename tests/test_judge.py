@@ -117,3 +117,12 @@ def test_tool_facts_keeps_results_json_small():
     facts = tool_facts(data)
     assert len(facts["slots"]) == 5 and facts["slots_total"] == 9 and "skills" not in facts["slots"][0]
     assert facts["note"] == "x" and "nested" not in facts
+
+
+def test_tool_facts_keep_the_issue_of_each_visit():
+    """Colab run 9, RC-06: the reply named the drum bearing from get_visit_history, but results.json
+    dropped the issue, so the judge could not see where it came from."""
+    data = {"appliance_id": "A-2001", "type": "washer", "visits": [
+        {"visit_id": "V-3003", "status": "completed", "date": "2026-11-20", "time_window": "morning",
+         "issue": "drum bearing noise (bearing replaced)", "appliance_id": "A-2001"}]}
+    assert tool_facts(data)["visits"][0]["issue"] == "drum bearing noise (bearing replaced)"
