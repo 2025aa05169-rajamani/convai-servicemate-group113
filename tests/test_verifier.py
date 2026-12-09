@@ -243,3 +243,17 @@ def test_colab_run5_rc06_keeps_the_remembered_date_and_drops_the_invented_repair
     ok, safe = Verifier().check_reply(reply, [BAD_ARGS, APPLIANCES], write=False, memory=[V3007_EVENT])
     assert not ok
     assert safe == "Visit V-3007 is booked on 2026-12-14 (morning). " + HISTORY_UNCHECKED
+
+
+def test_colab_run6_rc06_says_the_visit_was_not_checked_as_well_as_the_history():
+    """T4 run 6: the agent only fetched the appliance list, then invented both the visit and a repair.
+    The safe reply must not answer the history half alone and skip 'when is my washer visit?'."""
+    reply = "Your washer visit is booked for 2026-12-14. Yes, it was repaired by us before."
+    ok, safe = Verifier().check_reply(reply, [APPLIANCES], write=False, memory=[])
+    assert not ok
+    assert safe == SAFE_UNCHECKED + " " + HISTORY_UNCHECKED
+
+
+def test_history_alone_blocked_on_a_question_gives_only_the_history_line():
+    ok, safe = Verifier().check_reply("Yes, it was repaired by us before.", [APPLIANCES], write=False)
+    assert not ok and safe == HISTORY_UNCHECKED
