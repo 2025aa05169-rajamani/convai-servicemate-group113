@@ -331,6 +331,15 @@ def table_4e_budget(runs, only=None):
         if rows else None
 
 
+def gpu_warning(runs: list[Run]) -> list[str]:
+    """A note when the runs of one table ran on different GPUs (Colab gives a T4 when no L4 is free)."""
+    gpus = sorted({r.config["gpu"] for r in runs if r.config.get("gpu")})
+    if len(gpus) < 2:
+        return []
+    return [f"**Different GPUs ({', '.join(gpus)}):** latency, tokens/s and GPU-s are not comparable "
+            "across them; compare runs on the same GPU only."]
+
+
 def table_5a_models(runs, only=None):
     """5(a): model comparison - quality, speed and cost per run."""
     rows, ids = [], []
@@ -338,15 +347,16 @@ def table_5a_models(runs, only=None):
         m = run_metrics(run, runs)
         rows.append([run.label, pct(m["passed"], m["cases"]), m["judge"], m["lat_p50"], m["lat_p95"],
                      m["tokens_per_s"], round(m["gpu_s_per_turn"], 2), m["peak_mem_mb"], m["load_s"],
-                     "on" if run.config.get("cache", True) else "off"])
+                     "on" if run.config.get("cache", True) else "off", run.config.get("gpu")])
         ids.append(run.run_id)
     if not rows:
         return None
     return md(["run", "pass", "judge (1-5)", "turn p50 ms", "turn p95 ms", "tokens/s", "GPU-s / turn",
-               "peak GPU MB", "model load s", "cache"], rows, ids,
+               "peak GPU MB", "model load s", "cache", "GPU"], rows, ids,
               ["Judge = mean overall score from a different model (eval/judge.py); '-' = not judged yet.",
                "Model load = mean time to load the weights in a new process (each returning-customer session "
-               "runs in one); it is not counted in turn latency. '-' = an older log that did not record it."])
+               "runs in one); it is not counted in turn latency. '-' = an older log that did not record it.",
+               *gpu_warning(eval_runs(runs, only))])
 
 
 def table_5b_optimisation(runs, baseline: str | None, optimised: list[str] | None):
@@ -364,13 +374,14 @@ def table_5b_optimisation(runs, baseline: str | None, optimised: list[str] | Non
         m = run_metrics(runs[rid], runs)
         c = runs[rid].config
         rows.append([runs[rid].label, f"model={c.get('model')}, quant={c.get('quant') or '-'}, "
-                     f"cache={'on' if c.get('cache', True) else 'off'}",
+                     f"cache={'on' if c.get('cache', True) else 'off'}" + (f", gpu={c['gpu']}" if c.get("gpu") else ""),
                      pct(m["passed"], m["cases"]), m["judge"], m["lat_p50"], change(m["lat_p50"], base["lat_p50"]),
                      round(m["gpu_s_per_turn"], 2), change(m["gpu_s_per_turn"], base["gpu_s_per_turn"]),
                      m["peak_mem_mb"]])
         ids.append(rid)
     return md(["run", "setting", "pass", "judge", "turn p50 ms", "vs baseline", "GPU-s / turn", "vs baseline",
-               "peak GPU MB"], rows, ids, [f"Baseline: `{baseline}`."])
+               "peak GPU MB"], rows, ids,
+              [f"Baseline: `{baseline}`.", *gpu_warning([runs[r] for r in ids])])
 
 
 def table_5c_cost(runs, only=None, assumptions: Assumptions | None = None):

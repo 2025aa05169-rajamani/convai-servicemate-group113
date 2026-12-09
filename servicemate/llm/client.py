@@ -3,6 +3,7 @@
 Owner: M4 (loader, cache, logging hooks). M2 consumes it for generation settings.
 Models are loaded once per process (module-level registry) and shared between clients.
 """
+import functools
 import hashlib
 import json
 import os
@@ -27,15 +28,51 @@ _LOAD_LOCK = threading.Lock()
 _GEN_LOCK = threading.Lock()        # one GPU generation at a time (Streamlit reruns are threaded)
 
 
+@functools.lru_cache(maxsize=1)
+def _cuda_capability() -> tuple[int, int]:
+    try:
+        import torch
+        return torch.cuda.get_device_capability(0)
+    except Exception:  # noqa: BLE001 - no torch / no GPU: assume a modern GPU, the CPU rule decides
+        return (8, 0)
+
+
+def weight_dtype(model_key: str) -> str | None:
+    """The dtype a model's weights are loaded in (also the 4-bit compute dtype).
+
+    bfloat16 needs an Ampere-or-newer GPU (L4, A100: compute capability 8+). Colab sometimes gives a
+    T4 (7.5) instead, where bfloat16 is only emulated - slow, and some kernels fail - so older GPUs load
+    float16. On CPU float16 is poorly supported, so CPU loads bfloat16."""
+    cfg = config.MODELS.get(model_key)
+    if not cfg:
+        return None
+    name = cfg.get("dtype", "bfloat16")
+    if config.DEVICE == "cpu" and name == "float16":
+        return "bfloat16"
+    if config.DEVICE == "cuda" and name == "bfloat16" and _cuda_capability()[0] < 8:
+        return "float16"
+    return name
+
+
+def gpu_name() -> str | None:
+    """The GPU the models run on ('cpu' without one). Logged with every run, because latency, tokens/s and
+    GPU-seconds (Task 5) are only comparable between runs on the same GPU type."""
+    if config.DEVICE != "cuda":
+        return "cpu"
+    try:
+        import torch
+        return torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _load(model_key: str):
     cfg = config.MODELS[model_key]
     with _LOAD_LOCK:
         if cfg["name"] not in _LOADED:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
-            dtype = getattr(torch, cfg.get("dtype", "bfloat16"))
-            if config.DEVICE == "cpu" and dtype == torch.float16:
-                dtype = torch.bfloat16                      # fp16 is poorly supported on CPU
+            dtype = getattr(torch, weight_dtype(model_key))
             tok = AutoTokenizer.from_pretrained(cfg["name"])
             kwargs = {}
             if cfg.get("quant") == "4bit":              # ~4x smaller weights; needs bitsandbytes + CUDA
@@ -130,7 +167,7 @@ class LLMClient:
         self.telemetry.log("llm_call", model=self.model_key, model_name=self.cfg["name"], purpose=purpose,
                            temperature=temperature, tokens_in=res.tokens_in, tokens_out=res.tokens_out,
                            latency_ms=res.latency_ms, cache_hit=res.cache_hit,
-                           quant=self.cfg.get("quant") or self.cfg.get("dtype"),     # 4bit | bfloat16 ...
+                           quant=self.cfg.get("quant") or weight_dtype(self.model_key),   # 4bit | bfloat16 ...
                            original_latency_ms=original_latency_ms,
                            **({"case_id": case_id} if case_id else {}))   # else keep the harness context
 

@@ -281,3 +281,18 @@ def test_warmup_loads_once_and_logs_the_cold_start(tmp_path, monkeypatch):
     ev = [e for e in read_events(tel.path) if e["event"] == "model_load"]
     assert len(ev) == 1 and ev[0]["model"] == "qwen3b" and ev[0]["weights"] is True
     assert "schema_errors" not in ev[0]
+
+
+def test_t4_loads_float16_because_bfloat16_needs_ampere(monkeypatch):
+    """Colab gives a T4 (compute 7.5) when no L4 is free; bfloat16 is only emulated there."""
+    from eval import run_eval
+    from servicemate.llm import client as C
+    monkeypatch.setattr(C.config, "DEVICE", "cuda")
+    monkeypatch.setattr(C, "_cuda_capability", lambda: (7, 5))                 # T4
+    assert C.weight_dtype("qwen3b") == "float16" and run_eval._quant("qwen3b") == "float16"
+    assert run_eval._quant("qwen7b_4bit") == "4bit"                           # compute dtype follows it
+    monkeypatch.setattr(C, "_cuda_capability", lambda: (8, 9))                 # L4
+    assert C.weight_dtype("qwen3b") == "bfloat16"
+    monkeypatch.setattr(C.config, "DEVICE", "cpu")
+    assert C.weight_dtype("qwen3b") == "bfloat16" and C.gpu_name() == "cpu"
+    assert C.weight_dtype("nope") is None
