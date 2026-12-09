@@ -21,7 +21,7 @@ from servicemate import config
 from servicemate.agent.common import simple_build
 from servicemate.contracts import ToolResult
 from servicemate.conversation.recovery import RecoveryLadder, RecoveryOutcome
-from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS, TurnParse
+from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS, TIME_WINDOWS, TurnParse
 from servicemate.conversation.validators import TurnValidator, error_code
 from servicemate.llm.gen_settings import gen_kwargs
 from servicemate.prompts import PARSE_PROMPTS, customer_context, parse_system_prompt, reply_system_prompt
@@ -57,6 +57,9 @@ YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go a
 NO_RE = re.compile(r"^\s*(?:actually[\s,]+)?(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _NO_TAIL, re.I)
 WRITE_INTENTS = {"book_visit", "cancel_visit", "reschedule"}   # turns that ask for a change to a booking
 FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
+# "at my usual time", "same time as before": the customer points at their saved preferred_window.
+USUAL_TIME_RE = re.compile(r"\b(?:usual|normal|regular|preferred)\s+(?:time|window|slot)\b|\bsame time\b|"
+                           r"\bas (?:usual|always)\b", re.I)
 
 
 # Validator codes (M2) -> the slot whose value was rejected: that value is not kept in the state.
@@ -204,6 +207,7 @@ class ConversationManager:
             return prefix + self._direct_answer(state, user_text, history, memory), "direct"
         if intent in AGENT_INTENTS:
             self._resolve_appliance(state)
+            self._usual_time(state, intent, user_text)
             missing = [s for s in REQUIRED_SLOTS[intent] if not state.slots.get(s)]
             if missing:
                 state.move_to(Stage.COLLECTING)
@@ -260,6 +264,21 @@ class ConversationManager:
             state.slots["appliance_id"] = same_type[0]["appliance_id"]
         else:
             state.slots.pop("appliance_id", None)
+
+    def _usual_time(self, state, intent: str, user_text: str):
+        """'Book it at my usual time' -> the saved preferred_window. Only when the customer refers to it and
+        no window was given; the change still goes through the confirmation question, which names the window."""
+        if "time_window" not in REQUIRED_SLOTS[intent] or state.slots.get("time_window") \
+                or not USUAL_TIME_RE.search(user_text):
+            return
+        try:
+            rows = self.repo.list_memories(state.customer_id)
+        except AttributeError:                                      # minimal repos in some unit tests
+            return
+        window = next((r["value"] for r in rows if r.get("key") == "preferred_window"
+                       and r.get("category") != "event"), None)
+        if window in TIME_WINDOWS:
+            state.slots["time_window"] = window
 
     def _ask_for(self, state, intent: str, missing: list[str]) -> str:
         what = " and ".join(SLOT_LABELS[m] for m in missing)
