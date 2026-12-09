@@ -89,7 +89,7 @@ def build_manager(model_key: str):
                 prompts[name] = f.read()
     mgr = ConversationManager(
         llm=llm, repo=repo, registry=registry, agent=agent, memory=memory,
-        budget=budget, verifier=Verifier(), telemetry=telemetry, prompts=prompts,
+        budget=budget, verifier=Verifier(telemetry), telemetry=telemetry, prompts=prompts,
         baseline=PlanExecuteBaseline(llm, registry, telemetry, config.MAX_REACT_STEPS),
     )
     _MANAGERS[model_key] = mgr

@@ -40,8 +40,6 @@ SLOT_LABELS = {"appliance_id": "the appliance ID", "date": "your preferred date 
 REFUSAL = ("I'm sorry, I can only help with appliance repair: warranty checks, booking, rescheduling or "
            "cancelling technician visits, and remembering your service preferences. Is there something like "
            "that I can help you with?")
-SAFE_CLAIM_REPLY = ("I can't confirm that any change has been made. I only change bookings after you confirm, "
-                    "and only when the system reports success.")
 GENERIC_ERROR = ("Sorry, something went wrong while handling that. Please try again, or ask me to check "
                  "your visit status.")
 
@@ -63,8 +61,6 @@ YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go a
                     r"sounds good)" + _TAIL, re.I)
 NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
 FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
-CLAIM_RE = re.compile(r"\b(i(?:'ve| have)|has been|have been|is now|successfully|done)\b[^.!?]*"
-                      r"\b(booked|cancell?ed|rescheduled)\b", re.I)
 
 
 def classify_confirmation(text: str) -> str:
@@ -390,15 +386,11 @@ class ConversationManager:
         return self._verify(res.text, [])
 
     def _verify(self, reply: str, tool_results: list[ToolResult]) -> str:
-        if not self.use_improvements:                               # improvements off: no verifier, raw reply
-            return reply
-        try:
-            ok, safe = self.verifier.check_reply(reply, tool_results)
-            return reply if ok else safe
-        except NotImplementedError:                                 # TODO[M4]: fallback disappears with verifier
-            grounded = any(r.ok and (r.duplicate or r.data.get("status") in ("booked", "cancelled"))
-                           for r in tool_results)
-            return reply if grounded or not CLAIM_RE.search(reply) else SAFE_CLAIM_REPLY
+        """Grounding check (M4's verifier). With improvements off it still runs and logs (enforced=False),
+        so the false-success rate can be compared on/off, but the raw reply is returned."""
+        ctx = {k: v for k, v in (getattr(self.registry, "log_ctx", None) or {}).items() if v is not None}
+        ok, safe = self.verifier.check_reply(reply, tool_results, enforced=self.use_improvements, **ctx)
+        return reply if ok or not self.use_improvements else safe
 
     @staticmethod
     def _summary(state) -> str:

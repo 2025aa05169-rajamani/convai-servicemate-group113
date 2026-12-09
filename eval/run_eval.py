@@ -140,7 +140,7 @@ def build_manager(opts: Options, llm, telemetry, db_path: str, now_fn):
         llm=llm, repo=repo, registry=registry,
         agent=ReActAgent(llm, registry, telemetry, config.MAX_REACT_STEPS),
         memory=LongTermMemory(repo, llm, retriever=opts.memory, telemetry=telemetry, now_fn=now_fn),
-        budget=budget, verifier=Verifier(), telemetry=telemetry, prompts=load_prompts(),
+        budget=budget, verifier=Verifier(telemetry), telemetry=telemetry, prompts=load_prompts(),
         baseline=PlanExecuteBaseline(llm, registry, telemetry, config.MAX_REACT_STEPS),
         use_baseline=opts.variant == "baseline", now_fn=now_fn,
         short_term=SlidingWindow(k=6) if opts.short_term == "window" else RollingSummary(llm))
