@@ -43,6 +43,7 @@ from servicemate.contracts import ToolResult
 SAFE_NO_CHANGE = ("I can't confirm that any change has been made. I only change bookings after you confirm, "
                   "and only when the system reports success.")
 SAFE_UNCHECKED = "I only share details I've checked in the system, so please ask me again in a moment."
+_HISTORY_KINDS = ("repaired_before", "never_repaired")
 HISTORY_UNCHECKED = "I can't check this appliance's past repairs from here, so I won't guess whether it has had one."
 _SOMETHING_WRONG = "something went wrong on my side"
 _PLAIN_ERRORS = {"BAD_ARGS": _SOMETHING_WRONG, "UNKNOWN_TOOL": _SOMETHING_WRONG,
@@ -198,7 +199,9 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupp
 
     write: the customer asked for a change (book / cancel / reschedule). Only then does the reply say
     that nothing was changed; a blocked answer to a question says the details could not be checked.
-    unsupported: the blocked claims; a blocked repair-history claim adds HISTORY_UNCHECKED.
+    unsupported: the blocked claims; a blocked repair-history claim adds HISTORY_UNCHECKED. When a
+    question turn has no checked facts, any other blocked claim (say the visit date) adds SAFE_UNCHECKED
+    as well, so the reply does not quietly skip that part of the customer's question.
     remembered: saved visit events that backed a claim on a question turn; they are restated, so the
     true part of a blocked reply is kept even when no tool reported it this turn.
     The agent's own malformed calls (bad arguments, unknown tool) are not mentioned when the reply has
@@ -226,11 +229,11 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupp
     if errors:
         lead = "I couldn't complete that" if write else "I couldn't check that just now"
         parts.insert(0, f"{lead}: " + "; ".join(errors) + ".")
-    history = any(c["kind"] in ("repaired_before", "never_repaired") for c in unsupported)
+    history = [c for c in unsupported if c["kind"] in _HISTORY_KINDS]
+    if not changed and (write or not facts and (not history or len(history) < len(unsupported))):
+        parts.append(SAFE_NO_CHANGE if write else SAFE_UNCHECKED)   # e.g. "when is my visit?" went unchecked
     if history:
         parts.append(HISTORY_UNCHECKED)
-    if not changed and (write or not (facts or history)):
-        parts.append(SAFE_NO_CHANGE if write else SAFE_UNCHECKED)
     return " ".join(parts)
 
 
