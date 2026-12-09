@@ -263,3 +263,21 @@ def test_llm_call_records_the_weight_format(tmp_path):
     calls = [e for e in read_events(tel.path) if e["event"] == "llm_call"]
     assert [c["quant"] for c in calls] == ["4bit", "bfloat16"]
     assert all("schema_errors" not in c for c in calls)
+
+
+def test_warmup_loads_once_and_logs_the_cold_start(tmp_path, monkeypatch):
+    """Task 5a: loading the weights is logged as model_load, so it stays out of the first turn's latency."""
+    import os
+
+    from servicemate.llm import client as C
+    loads = []
+    monkeypatch.setattr(C, "_LOADED", {})
+    monkeypatch.setattr(C, "_load", lambda key: loads.append(key) or C._LOADED.setdefault(
+        C.config.MODELS[key]["name"], (None, None)))
+    tel = Telemetry("w1", str(tmp_path), strict=True)
+    llm = C.LLMClient("qwen3b", tel, cache_dir=os.path.join(str(tmp_path), "cache"))
+    assert isinstance(llm.warmup(), int) and llm.warmup() is None      # second call: already loaded
+    assert loads == ["qwen3b"]
+    ev = [e for e in read_events(tel.path) if e["event"] == "model_load"]
+    assert len(ev) == 1 and ev[0]["model"] == "qwen3b" and ev[0]["weights"] is True
+    assert "schema_errors" not in ev[0]

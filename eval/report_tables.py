@@ -161,6 +161,8 @@ def run_metrics(run: Run, runs: dict[str, Run] | None = None) -> dict:
         "verified": len(verify), "unsupported": len(unsupported),
         "reached": sum(not v.get("enforced", True) for v in unsupported),
         "react_steps": react_steps(run),
+        "load_s": (round(statistics.mean(e["latency_ms"] for e in loads) / 1000, 1)
+                   if (loads := [e for e in run.of("model_load") if e.get("weights", True)]) else None),
         "step_limit": sum(s.get("status") == "step_limit" for s in run.of("react_stop")),
         **measure(llm, turns),
     }
@@ -305,14 +307,16 @@ def table_5a_models(runs, only=None):
     for run in eval_runs(runs, only):
         m = run_metrics(run, runs)
         rows.append([run.label, pct(m["passed"], m["cases"]), m["judge"], m["lat_p50"], m["lat_p95"],
-                     m["tokens_per_s"], round(m["gpu_s_per_turn"], 2), m["peak_mem_mb"],
+                     m["tokens_per_s"], round(m["gpu_s_per_turn"], 2), m["peak_mem_mb"], m["load_s"],
                      "on" if run.config.get("cache", True) else "off"])
         ids.append(run.run_id)
     if not rows:
         return None
     return md(["run", "pass", "judge (1-5)", "turn p50 ms", "turn p95 ms", "tokens/s", "GPU-s / turn",
-               "peak GPU MB", "cache"], rows, ids,
-              ["Judge = mean overall score from a different model (eval/judge.py); '-' = not judged yet."])
+               "peak GPU MB", "model load s", "cache"], rows, ids,
+              ["Judge = mean overall score from a different model (eval/judge.py); '-' = not judged yet.",
+               "Model load = mean time to load the weights in a new process (each returning-customer session "
+               "runs in one); it is not counted in turn latency. '-' = an older log that did not record it."])
 
 
 def table_5b_optimisation(runs, baseline: str | None, optimised: list[str] | None):

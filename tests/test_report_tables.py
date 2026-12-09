@@ -84,6 +84,7 @@ def test_task6_table_shows_false_success_with_and_without_verifier(runs):
 def test_model_and_cost_tables(runs):
     a = R.table_5a_models(runs)
     assert row(a, "qwen3b react v2")[1:4] == ["75%", "4", "1500"]
+    assert row(a, "qwen3b react v2")[8] == "-"                  # the fixture predates model_load events
     c = R.table_5c_cost(runs, assumptions=Assumptions(gpu_name="Test GPU", gpu_usd_per_hour=1.0,
                                                      gpu_price_source="fixture"))
     # 300 x 1.5 turns x 1.0667 s / 0.5 / 3600 x 30 = 8.0 GPU-h -> $8
@@ -115,3 +116,10 @@ def test_react_steps_count_normal_finishes_from_step_events():
                           {"event": "react_stop", "agent_run_id": "c", "status": "step_limit", "steps": 6},
                           step("c", 5)])
     assert sorted(R.react_steps(run)) == [1, 3, 6]
+
+
+def test_model_load_is_reported_apart_from_turn_latency():
+    load = lambda ms, weights=True: {"event": "model_load", "model": "qwen3b", "latency_ms": ms,  # noqa: E731
+                                     "weights": weights}
+    run = R.Run("r", {}, [load(30000), load(20000), load(500, weights=False)])   # embedder-only load ignored
+    assert R.run_metrics(run)["load_s"] == 25.0
