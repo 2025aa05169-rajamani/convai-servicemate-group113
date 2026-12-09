@@ -146,7 +146,7 @@ def test_manager_enforces_with_improvements_and_only_logs_without(registry, repo
 def test_manager_marks_a_status_question_as_not_a_change(registry, log, repo):
     script = [json.dumps({"intent": "visit_status", "slots": {"visit_id": "V-5001"}, "missing_slots": [],
                           "secondary_intents": [], "memory_candidates": [], "needs_agent": True}),
-              json.dumps({"action": "get_visit_status", "args": {"visit_id: ": "V-5001"}}),
+              json.dumps({"action": "get_visit_status", "args": {"visit_number": "V-5001"}}),
               json.dumps({"final": "Your visit V-5001 is booked for 2026-12-01."})]
     llm = FakeLLM(script)
     mgr = ConversationManager(llm, repo, registry, ReActAgent(llm, registry, log), FakeMemory(), FakeBudget(),

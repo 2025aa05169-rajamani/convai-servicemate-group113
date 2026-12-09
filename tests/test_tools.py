@@ -160,3 +160,23 @@ def test_tool_calls_are_logged_without_raw_args(registry, log):
     ev = [e for e in log.events if e["event"] == "tool_call"][-1]
     assert ev["tool"] == "check_warranty" and ev["status"] == "ok" and "args_hash" in ev
     assert "A-1001" not in str(ev) and C1 not in str(ev)
+
+
+def test_argument_name_slips_are_fixed_but_values_are_not(registry, log):
+    """Colab RC-06: qwen3b sent {"visit_id: ": ...} and the status lookup failed as an unknown argument."""
+    r = registry.call("get_visit_status", {"visit_id: ": "V-5001"}, customer_id=C1)
+    assert r.ok and r.data["visit_id"] == "V-5001"
+    assert registry.call("get_visit_status", {' "Visit_ID" ': "V-5001"}, customer_id=C1).ok
+    assert registry.call("check_warranty", {"appliance id": "A-1001"}, customer_id=C1).ok      # inner space
+    assert any(e.get("renamed_args") == 1 for e in log.events if e["event"] == "tool_call")
+    # values are left alone, and unknown names are still refused
+    assert registry.call("get_visit_status", {"visit_id": " V-5001 "}, customer_id=C1).error_code == "BAD_ARGS"
+    assert registry.call("check_warranty", {"appliance_id": "A-1001", "x: ": "1"}, customer_id=C1).error_code == "BAD_ARGS"
+    # a disguised customer_id is still dropped, so identity can't come from the model
+    r = registry.call("check_warranty", {"appliance_id": "A-2001", "customer_id: ": C2}, customer_id=C1)
+    assert r.error_code == "NOT_OWNER"
+
+
+def test_colliding_argument_names_are_not_merged(registry):
+    r = registry.call("get_visit_status", {"visit_id": "V-5001", "visit_id: ": "V-5002"}, customer_id=C1)
+    assert r.error_code == "BAD_ARGS"                # ambiguous: refuse rather than pick one
