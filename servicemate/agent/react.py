@@ -3,12 +3,15 @@
 Stopping rules: final answer | awaiting customer confirmation | max steps | time budget | token budget |
 repeated identical call (twice) | 3 consecutive tool errors | infrastructure error (TIMEOUT/DB_ERROR) |
 2 unparseable model outputs.
+Early-final check: a final answer that skips the step the request needs (no proposal after slots were found;
+no visit lookup for a status question with a known visit id) is sent back once with an instruction.
 Error adaptation: a failed call yields an observation with a hint; repeating the identical (tool, args)
 is refused without being executed. The loop can only call read and propose_* tools; real changes are made
 by the manager after the customer confirms.
 Every step is checkpointed to `agent_runs`, so `resume(run_id)` continues after a restart (Task 3d).
 """
 import json
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -30,6 +33,8 @@ REACT_INSTRUCTIONS = (
     "call - change the arguments, use another tool, or tell the customer honestly; if a detail is missing, ask "
     "for it in final."
 )
+_VISIT_ID = re.compile(r"\bV-\d{3,}\b")
+_PROPOSE_FOR = {"book_visit": ("propose_booking", "slot_id"), "reschedule": ("propose_reschedule", "new_slot_id")}
 HONEST_FAILURE = "I'm sorry - I couldn't complete that just now. Nothing was changed. Please try again shortly."
 
 
@@ -66,6 +71,8 @@ class RunContext:
     final_text: str = ""
     stop_reason: str = ""
     pending_token: str | None = None
+    tool_names: list = field(default_factory=list)      # tool of each entry in tool_results
+    nudged: bool = False                                 # the early-final check has been used
 
 
 class ReActAgent:
@@ -123,6 +130,14 @@ class ReActAgent:
                 self._checkpoint(ctx, "running")
                 continue
 
+            if "final" in action and not ctx.nudged and (hint := self._early_final(ctx)):
+                ctx.nudged = True                             # once per run: the next final stands
+                self._log_step(ctx, "early_final", res, "nudged")
+                ctx.scratchpad += [{"role": "assistant", "content": res.text[:300]},
+                                   {"role": "user", "content": "Observation: " + hint}]
+                self._checkpoint(ctx, "running")
+                continue
+
             if "final" in action:
                 ctx.final_text = str(action["final"])
                 self._log_step(ctx, "final", res)
@@ -149,6 +164,7 @@ class ReActAgent:
                 ctx.seen.append(key)
 
             ctx.tool_results.append(asdict(result))
+            ctx.tool_names.append(tool)
             ctx.scratchpad += [{"role": "assistant", "content": json.dumps(
                                    {"thought": str(action.get("thought", ""))[:200], "action": tool, "args": args})},
                                {"role": "user", "content": "Observation: " + observation(result)}]
@@ -167,6 +183,29 @@ class ReActAgent:
         return self._stop(ctx, "step_limit", "max_steps")
 
     # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _early_final(ctx: RunContext) -> str:
+        """The instruction for a final answer that skips the step the request needs, else ''.
+
+        Seen with qwen3b on Colab: after check_availability found slots it asked the customer to "confirm one of
+        these slots" without proposing (RC-03), and it answered "when is my visit?" without get_visit_status
+        although the visit id was known (RC-06). A final that asks for a missing detail, or follows a failed or
+        empty lookup, is not sent back."""
+        intents = ctx.intent.split("+")
+        done = list(zip(ctx.tool_names, ctx.tool_results))
+        for intent, (tool, slot_arg) in _PROPOSE_FOR.items():
+            if intent not in intents or any(n.startswith("propose_") for n, _ in done):
+                continue
+            if any(n == "check_availability" and r.get("ok") and r.get("data", {}).get("slots") for n, r in done):
+                return (f"nothing is booked or changed yet. Call {tool} with one {slot_arg} from the "
+                        "check_availability result; the customer is asked to confirm after that.")
+        if "visit_status" in intents and "get_visit_status" not in ctx.tool_names:
+            ids = _VISIT_ID.findall(ctx.state_summary)
+            if ids:
+                return (f"you have not checked the visit yet. Call get_visit_status with visit_id {ids[0]} "
+                        "before answering.")
+        return ""
+
     def _stop(self, ctx: RunContext, status: str, reason: str, text: str = "") -> AgentResult:
         ctx.stop_reason, ctx.final_text = reason, text or ctx.final_text
         self._checkpoint(ctx, status)
