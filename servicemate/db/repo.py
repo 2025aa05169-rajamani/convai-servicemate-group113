@@ -107,6 +107,13 @@ class Repo:
             "WHERE v.customer_id = ? AND v.appliance_id = ? AND v.status = 'booked'",
             (customer_id, appliance_id))
 
+    def list_appliance_visits(self, customer_id: str, appliance_id: str) -> list[dict]:
+        """One appliance's visits, oldest first, with the issue (repair history for get_visit_history)."""
+        return self._all(
+            "SELECT v.visit_id, v.status, s.date, s.time_window, v.issue "
+            "FROM visits v JOIN slots s ON s.slot_id = v.slot_id WHERE v.customer_id = ? AND v.appliance_id = ? "
+            "ORDER BY s.date, v.visit_id", (customer_id, appliance_id))
+
     def list_visits(self, customer_id: str) -> list[dict]:
         return self._all(
             "SELECT v.visit_id, v.appliance_id, v.status, s.date, s.time_window "

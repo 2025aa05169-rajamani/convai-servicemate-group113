@@ -165,8 +165,8 @@ def is_supported(claim: dict, tool_results: list[ToolResult], memory: list[dict]
         return any("in_warranty" in r.data and bool(r.data["in_warranty"]) == want for r in done)
     status = _NEEDS_STATUS[kind]
     for r in done:
-        if r.data.get("status") == status and _matches(claim, r.data):
-            return True
+        if any(v.get("status") == status and _matches(claim, v) for v in _visit_records([r])):
+            return True                     # the result itself, or a visit in its list (get_visit_history)
         if kind == "booked" and r.duplicate and r.data.get("visit_id") and _matches(claim, r.data):
             return True                     # idempotent repeat: "already booked" is the truth
     if not write:                           # a question: the saved visit record may answer it
@@ -193,6 +193,17 @@ def _visit_line(d: dict) -> str:
     return f"Visit {d['visit_id']} is {d['status']}{when}.".replace(" ()", "")
 
 
+def _history_line(d: dict) -> str:
+    """get_visit_history's answer in one sentence: the completed visits are the appliance's past repairs."""
+    done = [v for v in d["visits"] if isinstance(v, dict) and v.get("status") == "completed"]
+    name = d.get("appliance_id") or "This appliance"
+    if not done:
+        return f"{name} has no earlier repairs on record."
+    items = "; ".join(f"{v.get('visit_id')} on {v.get('date')}" + (f" - {v['issue']}" if v.get("issue") else "")
+                      for v in done)
+    return f"{name} has been repaired before: {items}."
+
+
 def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupported=(),
                    remembered=()) -> str:
     """What really happened, stated only from tool results.
@@ -204,9 +215,11 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupp
     as well, so the reply does not quietly skip that part of the customer's question.
     remembered: saved visit events that backed a claim on a question turn; they are restated, so the
     true part of a blocked reply is kept even when no tool reported it this turn.
+    A visit-history lookup is restated too (its past repairs and upcoming visits), and then the reply
+    gives the real history instead of HISTORY_UNCHECKED.
     The agent's own malformed calls (bad arguments, unknown tool) are not mentioned when the reply has
     facts to give: the agent recovered, and the customer gains nothing from hearing about it."""
-    parts, errors, internal = [], [], []
+    parts, errors, internal, upcoming, looked_up = [], [], [], [], False
     for r in tool_results:
         d = r.data
         if not r.ok:
@@ -220,7 +233,15 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupp
             parts.append(f"{d.get('appliance_id', 'Your appliance')}: {d['note']}")
         elif d.get("visit_id") and d.get("status") and not r.needs_confirmation:
             parts.append(_visit_line(d))
+        elif isinstance(d.get("visits"), list):
+            looked_up = True
+            parts.append(_history_line(d))
+            upcoming += [v for v in d["visits"] if isinstance(v, dict) and v.get("status") == "booked"]
     told = {r.data.get("visit_id") for r in tool_results if r.ok}
+    for v in upcoming:
+        if v.get("visit_id") not in told:
+            told.add(v.get("visit_id"))
+            parts.append(_visit_line(v))
     parts += [_visit_line(v) for v in remembered if v["visit_id"] not in told]
     changed = any(r.ok and not r.needs_confirmation and not r.duplicate and _is_change(r.data)
                   for r in tool_results)
@@ -232,7 +253,7 @@ def grounded_reply(tool_results: list[ToolResult], *, write: bool = True, unsupp
     history = [c for c in unsupported if c["kind"] in _HISTORY_KINDS]
     if not changed and (write or not facts and (not history or len(history) < len(unsupported))):
         parts.append(SAFE_NO_CHANGE if write else SAFE_UNCHECKED)   # e.g. "when is my visit?" went unchecked
-    if history:
+    if history and not looked_up:
         parts.append(HISTORY_UNCHECKED)
     return " ".join(parts)
 

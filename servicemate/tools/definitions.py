@@ -143,6 +143,17 @@ def get_visit_status(ctx: ToolContext, args: dict) -> ToolResult:
     return ToolResult(ok=True, data={k: v[k] for k in ("visit_id", "appliance_id", "status", "date", "time_window")})
 
 
+def get_visit_history(ctx: ToolContext, args: dict) -> ToolResult:
+    """Every visit of one appliance (completed ones are its past repairs). An empty list is a real answer:
+    the appliance has no visits on record."""
+    app = ctx.repo.get_appliance(ctx.customer_id, args["appliance_id"])
+    if not app:
+        return _not_owner("Appliance")
+    visits = ctx.repo.list_appliance_visits(ctx.customer_id, app["appliance_id"])
+    return ToolResult(ok=True, data={"appliance_id": app["appliance_id"], "type": app["type"],
+                                     "visits": [{**v, "appliance_id": app["appliance_id"]} for v in visits]})
+
+
 # ====================================================================== propose tools (change nothing)
 def propose_booking(ctx: ToolContext, args: dict) -> ToolResult:
     app = ctx.repo.get_appliance(ctx.customer_id, args["appliance_id"])
@@ -306,6 +317,9 @@ def build_tools() -> list[Tool]:
               "time_window": {"type": "str", "enum": WINDOWS, "description": "optional"},
               "appliance_type": {"type": "str", "description": "optional, e.g. washer"}}, check_availability),
         Tool("get_visit_status", "Get status of one visit.", dict(vid), get_visit_status),
+        Tool("get_visit_history", "List all visits of one appliance, past repairs included.",
+             {"appliance_id": {"type": "str", "required": True, "pattern": ID_PATTERN, "description": "e.g. A-1001"}},
+             get_visit_history),
         Tool("propose_booking", "Prepare a visit booking; asks the customer to confirm. Changes nothing yet.",
              {"appliance_id": {"type": "str", "required": True, "pattern": ID_PATTERN},
               "slot_id": {"type": "str", "required": True, "pattern": ID_PATTERN, "description": "from check_availability"},
@@ -328,6 +342,6 @@ INTENT_TOOLS = {
     "book_visit": ["get_customer_appliances", "check_warranty", "check_availability", "propose_booking"],
     "cancel_visit": ["get_customer_appliances", "get_visit_status", "propose_cancel"],
     "reschedule": ["get_visit_status", "check_availability", "propose_reschedule"],
-    "visit_status": ["get_customer_appliances", "get_visit_status"],
+    "visit_status": ["get_customer_appliances", "get_visit_status", "get_visit_history"],
 }
 DEFAULT_TOOLS = ["get_customer_appliances", "check_warranty", "get_visit_status"]

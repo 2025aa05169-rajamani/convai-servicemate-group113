@@ -257,3 +257,32 @@ def test_colab_run6_rc06_says_the_visit_was_not_checked_as_well_as_the_history()
 def test_history_alone_blocked_on_a_question_gives_only_the_history_line():
     ok, safe = Verifier().check_reply("Yes, it was repaired by us before.", [APPLIANCES], write=False)
     assert not ok and safe == HISTORY_UNCHECKED
+
+
+HISTORY_A2001 = ToolResult(ok=True, data={"appliance_id": "A-2001", "type": "washer", "visits": [
+    {"visit_id": "V-3003", "status": "completed", "date": "2026-11-20", "time_window": "morning",
+     "issue": "drum bearing noise (bearing replaced)", "appliance_id": "A-2001"},
+    {"visit_id": "V-3007", "status": "booked", "date": "2026-12-14", "time_window": "morning",
+     "issue": "grinding noise", "appliance_id": "A-2001"}]})
+
+
+def test_repair_claim_backed_by_the_visit_history_passes():
+    reply = "Your washer visit V-3007 is booked on 2026-12-14. Yes, we repaired it before, on 2026-11-20."
+    assert Verifier().check_reply(reply, [HISTORY_A2001], write=False)[0]
+
+
+def test_colab_run8_rc06_invented_no_repair_is_replaced_by_the_real_history():
+    """T4 run 8: the agent checked V-3007 and then said the washer had never been repaired."""
+    reply = "Your washer visit V-3007 is booked on 2026-12-14 (morning). It hasn't been repaired by us before."
+    ok, safe = Verifier().check_reply(reply, [STATUS_V3007, HISTORY_A2001], write=False)
+    assert not ok
+    assert safe == ("Visit V-3007 is booked on 2026-12-14 (morning). A-2001 has been repaired before: "
+                    "V-3003 on 2026-11-20 - drum bearing noise (bearing replaced).")
+    assert HISTORY_UNCHECKED not in safe
+
+
+def test_no_repairs_on_record_backs_never_repaired():
+    empty = ToolResult(ok=True, data={"appliance_id": "A-2002", "type": "fridge", "visits": []})
+    assert Verifier().check_reply("It has never been repaired before.", [empty], write=False)[0]
+    ok, safe = Verifier().check_reply("Yes, it was repaired by us before.", [empty], write=False)
+    assert not ok and safe == "A-2002 has no earlier repairs on record."
