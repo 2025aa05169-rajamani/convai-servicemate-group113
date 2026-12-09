@@ -88,7 +88,7 @@ class ReActAgent:
         if not row:
             return AgentResult("failed", HONEST_FAILURE, stop_reason="NO_CHECKPOINT", run_id=run_id)
         ctx = RunContext(**json.loads(row["scratchpad_json"]))
-        self.telemetry.log("react_resume", run_id=run_id, step=ctx.step, status=row["status"])
+        self.telemetry.log("react_resume", agent_run_id=run_id, step=ctx.step, status=row["status"])
         if row["status"] == "running":
             return self._loop(ctx, prompt_builder)
         return self._result(ctx, row["status"])
@@ -169,7 +169,7 @@ class ReActAgent:
     def _stop(self, ctx: RunContext, status: str, reason: str, text: str = "") -> AgentResult:
         ctx.stop_reason, ctx.final_text = reason, text or ctx.final_text
         self._checkpoint(ctx, status)
-        self.telemetry.log("react_stop", run_id=ctx.run_id, status=status, reason=reason, steps=ctx.step,
+        self.telemetry.log("react_stop", agent_run_id=ctx.run_id, status=status, reason=reason, steps=ctx.step,
                            tokens=ctx.tokens)
         return self._result(ctx, status)
 
@@ -182,5 +182,5 @@ class ReActAgent:
         self.registry.repo.save_agent_step(ctx.run_id, ctx.step, json.dumps(asdict(ctx)), status)
 
     def _log_step(self, ctx: RunContext, action: str, res, outcome: str = ""):
-        self.telemetry.log("react_step", run_id=ctx.run_id, step=ctx.step, action=action, outcome=outcome,
+        self.telemetry.log("react_step", agent_run_id=ctx.run_id, step=ctx.step, action=action, outcome=outcome,
                            tokens_in=res.tokens_in, tokens_out=res.tokens_out, session_id=ctx.session_id)
