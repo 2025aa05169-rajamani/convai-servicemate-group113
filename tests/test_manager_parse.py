@@ -119,3 +119,4 @@ def test_faq_reply_uses_reply_prompt_and_settings(registry, log, repo):
     messages, kw = llm.calls[1]
     assert t["route"] == "direct" and "Never output JSON" in messages[0]["content"]
     assert (kw["purpose"], kw["temperature"], kw["json_mode"]) == ("reply", 0.3, False)
+    assert "intent=faq" in "\n".join(m["content"] for m in messages)    # session state reaches the reply

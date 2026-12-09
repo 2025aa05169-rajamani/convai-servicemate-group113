@@ -167,9 +167,10 @@ class ConversationManager:
             msg = outcome.message if outcome and outcome.message else "Sorry, I didn't quite get that. " \
                                                                        "Could you rephrase it?"
             return prefix + msg, "parse_failed"
+        assert outcome is not None                                  # a parse always comes with its outcome
         state.intent = parsed.intent
         if outcome.action == "refuse":                              # business rule (e.g. cancel < 24h)
-            return prefix + outcome.message, "refuse_rule"
+            return prefix + (outcome.message or ""), "refuse_rule"
         rejected = {_VIOLATION_SLOT.get(error_code(e)) for e in outcome.errors}
         for k, v in parsed.slots.model_dump().items():
             if v and k not in rejected:
@@ -178,7 +179,7 @@ class ConversationManager:
             for k in rejected - {None}:
                 state.slots.pop(k, None)
             state.move_to(Stage.COLLECTING)
-            return prefix + outcome.message, "clarify"
+            return prefix + (outcome.message or ""), "clarify"
         intent = parsed.intent
         if intent == "memory_update" and FORGET_RE.search(user_text):
             intent = "forget"                                       # model misread a forget request as a save
@@ -374,8 +375,8 @@ class ConversationManager:
 
     # ================================================================== replies
     def _direct_answer(self, state, user_text, history, memory) -> str:
-        parts = {"system": reply_system_prompt(self.now_fn()),       # plain-text reply prompt, never JSON "tools": [], "state": self._summary(state), "memory": memory,
-                 "history": history, "scratchpad": [], "user": user_text}
+        parts = {"system": reply_system_prompt(self.now_fn()),       # plain-text reply prompt, never JSON
+                 "tools": [], "state": self._summary(state), "memory": memory, "history": history, "scratchpad": [], "user": user_text}
         res = self.llm.chat(self.pb.build_prompt(parts)[0], **gen_kwargs("reply"))
         return self._verify(res.text, [])
 
