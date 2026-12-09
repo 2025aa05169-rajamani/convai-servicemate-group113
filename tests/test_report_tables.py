@@ -1,4 +1,5 @@
 """Owner: M4. report_tables.py and cost.py against the hand-made fixture log (tests/fixtures/)."""
+import json
 import os
 
 import pytest
@@ -123,3 +124,17 @@ def test_model_load_is_reported_apart_from_turn_latency():
                                      "weights": weights}
     run = R.Run("r", {}, [load(30000), load(20000), load(500, weights=False)])   # embedder-only load ignored
     assert R.run_metrics(run)["load_s"] == 25.0
+
+
+def test_repeat_runs_of_one_setup_get_their_start_time_in_the_label(tmp_path):
+    """Two Colab runs of the same setup both showed as 'qwen3b react v2'; repeats now carry their start time."""
+    cfg = {"model": "qwen3b", "variant": "react", "improvements": True}
+    lines = [{"run_id": rid, "event": "run_start", "config": c} for rid, c in (
+        ("eval_qwen3b_react_20261209_190959", cfg), ("eval_qwen3b_react_20261209_193119", cfg),
+        ("eval_qwen3b_baseline_20261209_200000", {**cfg, "variant": "baseline"}))]
+    path = tmp_path / "runs.jsonl"
+    path.write_text("\n".join(json.dumps(e) for e in lines))
+    runs = R.load_runs([str(path)])
+    assert runs["eval_qwen3b_react_20261209_190959"].label == "qwen3b react v2 (12-09 19:09)"
+    assert runs["eval_qwen3b_react_20261209_193119"].label == "qwen3b react v2 (12-09 19:31)"
+    assert runs["eval_qwen3b_baseline_20261209_200000"].label == "qwen3b baseline v2"     # no repeat: unchanged
