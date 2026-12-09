@@ -6,8 +6,9 @@ Two prompts, two jobs:
 - the REPLY prompt (reply.md) is used for free-text answers (faq, chitchat) and never asks for JSON.
 
 Prompts are markdown files in this folder. A leading HTML comment (<!-- ... -->) is an author note
-and is stripped. Placeholders {{TODAY}} and {{WEEKDAY}} are filled from the injectable clock, so
-relative dates ("tomorrow") can be resolved by the model (session-on-a-date tests, Task 4c).
+and is stripped. Placeholders {{TODAY}}, {{WEEKDAY}} and {{CALENDAR}} (the next 14 dates with
+weekdays) are filled from the injectable clock, so relative dates ("tomorrow", "Tuesday") can be
+resolved by the model (session-on-a-date tests, Task 4c).
 """
 import json
 import os
@@ -31,13 +32,30 @@ def _day(today: date | datetime | None) -> date:
     return today.date() if isinstance(today, datetime) else today
 
 
+CALENDAR_DAYS = 14
+
+
+def calendar(d: date, days: int = CALENDAR_DAYS) -> str:
+    """The next `days` dates with weekdays, e.g. "Sun 2026-12-06 (tomorrow), Mon 2026-12-07, ...".
+
+    Small models get weekday arithmetic wrong ("Tuesday" -> a Monday date); a lookup list fixes that
+    for ~100 prompt tokens (v1 failure analysis, report 2(a))."""
+    out = []
+    for i in range(1, days + 1):
+        day = d + timedelta(days=i)
+        out.append(f"{day.strftime('%a')} {day.isoformat()}" + (" (tomorrow)" if i == 1 else ""))
+    return ", ".join(out)
+
+
 def render(text: str, today: date | datetime | None = None, name: str = "prompt") -> str:
-    """Strip the author note and fill {{TODAY}} / {{WEEKDAY}}."""
+    """Strip the author note and fill {{TODAY}} / {{WEEKDAY}} / {{CALENDAR}}."""
     d = _day(today)
     text = _COMMENT.sub("", text, count=1).strip()
-    unfilled = set(re.findall(r"\{\{(\w+)\}\}", text)) - {"TODAY", "WEEKDAY"}
+    unfilled = set(re.findall(r"\{\{(\w+)\}\}", text)) - {"TODAY", "WEEKDAY", "CALENDAR"}
     if unfilled:
         raise ValueError(f"{name} has unknown placeholders: {sorted(unfilled)}")
+    if "{{CALENDAR}}" in text:
+        text = text.replace("{{CALENDAR}}", calendar(d))
     return text.replace("{{TODAY}}", d.isoformat()).replace("{{WEEKDAY}}", d.strftime("%A"))
 
 

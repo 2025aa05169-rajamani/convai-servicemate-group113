@@ -51,12 +51,12 @@ def test_retry_fixes_it(repo):
     sent, kw = llm.calls[0]
     assert kw["temperature"] == 0.0 and kw["purpose"] == "recovery"
     assert "JSON_INVALID" in sent[-1]["content"] and sent[-2]["role"] == "assistant"
-    assert recovery_events(log) == [("retry", True)]
+    assert recovery_events(log) == [("repair", False), ("retry", True)]    # nothing to repair: no JSON
 
 
 def test_repair_after_failed_retry(repo):
     fenced = "```json\n" + GOOD.replace('"2026-12-06"', '"tomorrow"') + "\n```"
-    lad, _, log = ladder(repo, ["still not json"])
+    lad, _, log = ladder(repo, ["still not json"], order=("retry", "repair"))
     out = lad.handle(MSGS, fenced, CUST, NOW)
     assert out.action == "proceed" and out.rung == "repair"
     assert out.parsed.slots.date == "2026-12-06"
@@ -68,13 +68,21 @@ def test_clarify_when_everything_fails(repo):
     out = lad.handle(MSGS, "nope", CUST, NOW)
     assert out.action == "clarify" and out.rung == "clarify" and out.parsed is None
     assert "What would you like to do" in out.message
-    assert recovery_events(log) == [("retry", False), ("repair", False), ("clarify", True)]
+    assert recovery_events(log) == [("repair", False), ("retry", False), ("repair", False), ("clarify", True)]
 
 
-def test_repair_first_order_saves_the_llm_call(repo):
-    lad, llm, _ = ladder(repo, [GOOD], order=("repair", "retry"))
+def test_default_order_repairs_first_and_saves_the_llm_call(repo):
+    lad, llm, log = ladder(repo, [GOOD])
     out = lad.handle(MSGS, "```json\n" + GOOD + "\n```", CUST, NOW)
-    assert out.rung == "repair" and llm.calls == []
+    assert out.rung == "repair" and llm.calls == [] and recovery_events(log) == [("repair", True)]
+
+
+def test_default_order_repairs_a_fenced_retry_answer(repo):
+    """phi-3.5-mini fences every answer, including the retry: the last repair rescues it."""
+    lad, llm, log = ladder(repo, ["```json\n" + GOOD + "\n```"])
+    out = lad.handle(MSGS, "Sure, booking it now.", CUST, NOW)
+    assert out.action == "proceed" and out.rung == "repair" and out.llm_calls == 1
+    assert recovery_events(log) == [("repair", False), ("retry", False), ("repair", True)]
 
 
 def test_missing_slot_inconsistency_is_repaired(repo):
@@ -150,6 +158,24 @@ def test_repair_extracts_and_loosens_json(raw):
 ])
 def test_repair_intent_synonyms(intent, expected):
     assert fixed(json.dumps({"intent": intent})).intent == expected
+
+
+def test_repair_quotes_bare_enum_values():
+    """qwen2.5-3B + prompt v1 wrote {"intent": check_warranty, ...} (17/52 cases on the GPU run)."""
+    p = fixed('{"intent": check_warranty, "slots": {"appliance_id": "A-2002", "time_window": morning}, '
+              '"secondary_intents": [book_visit, faq], "memory_candidates": [{"key": "k", "value": "v", '
+              '"category": preference}], "needs_agent": true}')
+    assert (p.intent, p.slots.time_window, p.secondary_intents) == ("check_warranty", "morning", ["book_visit", "faq"])
+    assert p.memory_candidates[0].category == "preference"
+
+
+def test_repair_leaves_enum_words_inside_strings_alone():
+    p = fixed('{"intent": book_visit, "slots": {"issue": "noisy in the morning, loud"}}')
+    assert p.intent == "book_visit" and p.slots.issue == "noisy in the morning, loud"
+
+
+def test_repair_does_not_quote_unknown_bare_words():
+    assert repair('{"intent": order_pizza}', date(2026, 12, 5)) is None
 
 
 def test_repair_unknown_intent_gives_up():
