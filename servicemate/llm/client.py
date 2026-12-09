@@ -59,13 +59,14 @@ def get_tokenizer(model_key: str):
 
 
 class LLMClient:
-    def __init__(self, model_key: str, telemetry, cache_dir: str = ".cache"):
+    def __init__(self, model_key: str, telemetry, cache_dir: str = ".cache", cache: bool = True):
         if model_key not in config.MODELS:
             raise ValueError(f"unknown model {model_key}")
         self.model_key = model_key
         self.cfg = config.MODELS[model_key]
         self.telemetry = telemetry
         self.cache_dir = cache_dir
+        self.cache = cache                  # False: always generate (latency/optimisation runs)
         os.makedirs(cache_dir, exist_ok=True)
         self._embedder = None
 
@@ -77,14 +78,14 @@ class LLMClient:
     def chat(self, messages: list[dict], *, temperature: float = 0.0,
              json_mode: bool = False, max_tokens: int = 400,
              purpose: str = "parse", case_id: str | None = None,
-             use_cache: bool = True) -> LLMResult:
+             use_cache: bool | None = None) -> LLMResult:
         """Generate a reply and log it (event=llm_call) with exact token counts.
 
         Only deterministic calls (temperature == 0) are cached/replayed; hits are logged cache_hit=true.
         TODO[M2]: per-purpose generation settings (parse=0, reply=0.3, ...) from experiments.
         """
         path = self._cache_path(messages, temperature, json_mode, max_tokens)
-        cacheable = use_cache and temperature == 0
+        cacheable = (self.cache if use_cache is None else use_cache) and temperature == 0
         if cacheable and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 d = json.load(f)
@@ -129,7 +130,8 @@ class LLMClient:
         self.telemetry.log("llm_call", model=self.model_key, model_name=self.cfg["name"], purpose=purpose,
                            temperature=temperature, tokens_in=res.tokens_in, tokens_out=res.tokens_out,
                            latency_ms=res.latency_ms, cache_hit=res.cache_hit,
-                           original_latency_ms=original_latency_ms, case_id=case_id)
+                           original_latency_ms=original_latency_ms,
+                           **({"case_id": case_id} if case_id else {}))   # else keep the harness context
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Local sentence-transformers embedding (Task 4c-B), normalised vectors."""
