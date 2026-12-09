@@ -41,11 +41,20 @@ REFUSAL = ("I'm sorry, I can only help with appliance repair: warranty checks, b
 GENERIC_ERROR = ("Sorry, something went wrong while handling that. Please try again, or ask me to check "
                  "your visit status.")
 
-_TAIL = (r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm|"
-         r"(?:remember|save|update|store|note) (?:it|that|this)))*[\s.!]*$")
+# A confirmation is a yes/no word followed only by politeness or by the action it confirms ("Yes, cancel
+# it.", "No, don't save that."). Anything more ("Yes, but make it Tuesday", "Yes, book it for Friday")
+# is not a plain yes: it is parsed as a new request, so a changed detail is never confirmed by accident.
+_OBJ = r"(?:it|that|this|them|the (?:visit|booking|appointment|change|request))"
+_VERB = (r"(?:confirm|book|cancel|reschedule|move|update|change|save|remember|store|note|keep|proceed|"
+         r"go ahead|do it|go for it)")
+_ACT = rf"{_VERB}(?:\s+{_OBJ})?"
+_POLITE = r"(?:please|thanks|thank you|thanks a lot|that's (?:fine|ok|okay)|sounds good)"
+_YES_TAIL = rf"(?:[\s,.!-]+(?:{_POLITE}|please\s+{_ACT}|{_ACT}))*[\s.!]*$"
+_NO_TAIL = (rf"(?:[\s,.!-]+(?:{_POLITE}|leave it|forget it|(?:please\s+)?(?:don'?t|do not)\s+{_ACT}|"
+            rf"{_VERB}\s+{_OBJ}))*[\s.!]*$")
 YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|proceed|do it|please do|"
-                    r"sounds good)" + _TAIL, re.I)
-NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
+                    r"sounds good)" + _YES_TAIL, re.I)
+NO_RE = re.compile(r"^\s*(?:actually[\s,]+)?(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _NO_TAIL, re.I)
 WRITE_INTENTS = {"book_visit", "cancel_visit", "reschedule"}   # turns that ask for a change to a booking
 FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
 
