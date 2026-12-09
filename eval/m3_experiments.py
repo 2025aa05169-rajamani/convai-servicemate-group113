@@ -121,7 +121,7 @@ def budget_compare(count_fn, log):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=None, help="qwen7b | llama3b (needs the GPU node)")
+    ap.add_argument("--model", default=None, help="any key from servicemate/config.py MODELS, e.g. qwen3b | qwen7b | llama3b (needs the GPU node)")
     args = ap.parse_args()
     log = Telemetry(f"m3_{uuid.uuid4().hex[:8]}", config.LOG_DIR)
     llm = None

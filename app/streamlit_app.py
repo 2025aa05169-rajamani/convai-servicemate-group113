@@ -15,8 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from servicemate import config  # noqa: E402
 
 CUSTOMERS = ["C-1001", "C-1002", "C-1003", "C-1004"]  # synthetic customers (see db/seed.py)
-MODEL_OPTIONS = {"Qwen2.5-7B-Instruct": "qwen7b", "Llama-3.2-3B-Instruct": "llama3b",
-                 "Qwen2.5-3B-Instruct": "qwen3b"}
+MODEL_OPTIONS = {v["label"]: k for k, v in config.MODELS.items()}   # display name -> key (from config.py)
+DEFAULT_MODEL_LABEL = config.MODELS[config.DEFAULT_MODEL]["label"]
 
 st.set_page_config(page_title="ServiceMate", page_icon="🔧")
 st.title("ServiceMate – Appliance Repair Desk")
@@ -87,7 +87,7 @@ def new_session():
 if "session_id" not in st.session_state:
     new_session()
     st.session_state.customer = CUSTOMERS[0]
-    st.session_state.model_label = list(MODEL_OPTIONS)[0]
+    st.session_state.model_label = DEFAULT_MODEL_LABEL
 
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
