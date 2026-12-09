@@ -140,3 +140,29 @@ def test_every_confirmation_in_the_test_plan_is_recognised():
     wrong = [(case.id, i, t.user) for case in load_cases().cases for i, t in enumerate(case.turns, 1)
              if classify_confirmation(t.user) != {"confirm_yes": "yes", "confirm_no": "no"}.get(t.expect.intent, "other")]
     assert wrong == []
+
+
+def _save_window(repo, value, category="preference"):
+    repo.upsert_memory(C1, "preferred_window", value, category, 0.5, "S0", "2026-12-01T09:00:00")
+
+
+def test_usual_time_is_taken_from_the_saved_preference(registry, log, repo):
+    _save_window(repo, "morning")
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+              json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
+    mgr, _ = make(registry, log, repo, script)
+    t = mgr.handle_turn(C1, "S1", "Book my washer A-1001 for 10 December at my usual time")
+    assert t["route"] == "agent" and t["state"]["stage"] == "AWAITING_CONFIRM"
+    assert "morning" in t["reply"] and len(repo.list_visits(C1)) == 1   # still waits for the customer's yes
+
+
+@pytest.mark.parametrize("text, saved", [
+    ("Book my washer A-1001 for 10 December", "morning"),                # no reference to a usual time
+    ("Book my washer A-1001 for 10 December at my usual time", None),    # nothing saved
+])
+def test_time_window_is_asked_unless_the_customer_points_at_a_saved_one(registry, log, repo, text, saved):
+    if saved:
+        _save_window(repo, saved)
+    mgr, _ = make(registry, log, repo, [parse("book_visit", appliance_id="A-1001", date="2026-12-10")])
+    t = mgr.handle_turn(C1, "S1", text)
+    assert t["route"] == "clarify" and "time window" in t["reply"]
