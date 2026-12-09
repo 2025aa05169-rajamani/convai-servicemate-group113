@@ -331,5 +331,3 @@ INTENT_TOOLS = {
     "visit_status": ["get_customer_appliances", "get_visit_status"],
 }
 DEFAULT_TOOLS = ["get_customer_appliances", "check_warranty", "get_visit_status"]
-
-# TODO[M4]: failure-injection hooks live in ToolRegistry.inject_failure(); add richer scenarios there.

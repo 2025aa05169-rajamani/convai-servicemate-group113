@@ -453,6 +453,7 @@ def run(plan: TestPlan, cases: list[Case], opts: Options, run_id: str, log_dir: 
     work_dir = os.path.join(log_dir, "eval", run_id)
     os.makedirs(work_dir, exist_ok=True)
     telemetry.log("run_start", config={**asdict(opts), "fake_script": bool(opts.fake_script),
+                                       "quant": _quant(opts.model),
                                        "cases": [c.id for c in cases], "plan_version": plan.version,
                                        "seed_version": plan.seed_version, "git": _git_rev()})
     parent_llm = llm
@@ -566,6 +567,12 @@ def format_summary(run_id, opts, summary, results, log_path, work_dir) -> str:
             lines.append(f"  {r['case_id']:<6} " + ", ".join(bad[:4]) + (" ..." if len(bad) > 4 else ""))
     lines += [f"log: {log_path}", f"transcripts: {os.path.join(work_dir, 'results.json')}"]
     return "\n".join(lines)
+
+
+def _quant(model: str) -> str | None:
+    """Weight format of a model key: '4bit' for quantised models, else its dtype (None for 'fake')."""
+    cfg = config.MODELS.get(model) or {}
+    return cfg.get("quant") or cfg.get("dtype")
 
 
 def _git_rev() -> str | None:

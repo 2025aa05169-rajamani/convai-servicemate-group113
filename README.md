@@ -36,6 +36,50 @@ python app/cli.py
 python -m pytest tests -q
 ```
 
+## Evaluation: how the report numbers are produced
+
+Every number in the report comes from the logs in `logs/run_<run_id>.jsonl`. The eval tools build their own
+databases from the frozen seed (`servicemate/db/seed.py`), so `scripts/dev_seed.py` is not needed for them.
+Run everything from the project root.
+
+1. Run the 36-case test plan (`eval/test_cases.yaml`) against one model and variant:
+```
+python -m eval.run_eval --list                                   # show the cases
+python -m eval.run_eval --model qwen3b --no-cache                # all cases, ReAct, improvements on
+python -m eval.run_eval --model qwen3b --no-improvements         # system_v1, verifier not enforced, no token cap
+python -m eval.run_eval --model qwen3b --variant baseline --category multi_step
+python -m eval.run_eval --model qwen3b --cases MD-01,RC-01       # a chain case runs its whole chain
+python -m eval.run_eval --model fake                             # no GPU: checks the harness only
+```
+   Returning-customer sessions each run in a new process with their own date. Reply text for reading
+   failures is in `logs/eval/<run_id>/results.json` (git-ignored).
+
+2. Parse-only benchmark for Task 2 (M2):
+```
+python eval/run_parse_bench.py run --model qwen3b --prompt v2 --method few
+python eval/run_parse_bench.py summary logs/run_<run_id>.jsonl
+```
+
+3. Memory and budget experiments for Task 4 (M3):
+```
+python eval/m3_experiments.py --model qwen3b
+```
+
+4. LLM-as-judge (Task 7a). The judge must be a different model from the one that wrote the replies:
+```
+python -m eval.judge score --results logs/eval/<run_id>/results.json --judge-model llama3b
+python -m eval.judge export-human --judgements logs/eval/<run_id>/judge_llama3b.json   # 10 replies to label
+python -m eval.judge agreement --judgements logs/eval/<run_id>/judge_llama3b.json      # kappa and MAE
+```
+
+5. Report tables, written to `report/tables/*.md`. Each table names the run_ids it used:
+```
+python -m eval.report_tables logs/run_*.jsonl
+python -m eval.report_tables logs/run_*.jsonl --opt-baseline <run_id> --opt-runs <run_id> \
+    --gpu-name "<GPU>" --gpu-usd-per-hour <price> --gpu-price-source "<where>, <date>"
+```
+   The cost table has no default GPU price: give the price and where it comes from.
+
 ### Sample conversation (customer C-1001)
 | You say | What should happen |
 |---|---|

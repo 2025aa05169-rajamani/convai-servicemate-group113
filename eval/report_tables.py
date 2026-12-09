@@ -316,7 +316,8 @@ def table_5b_optimisation(runs, baseline: str | None, optimised: list[str] | Non
             continue
         m = run_metrics(runs[rid], runs)
         c = runs[rid].config
-        rows.append([runs[rid].label, f"model={c.get('model')}, cache={'on' if c.get('cache', True) else 'off'}",
+        rows.append([runs[rid].label, f"model={c.get('model')}, quant={c.get('quant') or '-'}, "
+                     f"cache={'on' if c.get('cache', True) else 'off'}",
                      pct(m["passed"], m["cases"]), m["judge"], m["lat_p50"], change(m["lat_p50"], base["lat_p50"]),
                      round(m["gpu_s_per_turn"], 2), change(m["gpu_s_per_turn"], base["gpu_s_per_turn"]),
                      m["peak_mem_mb"]])
