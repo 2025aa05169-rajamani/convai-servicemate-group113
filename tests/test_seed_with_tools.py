@@ -99,3 +99,70 @@ def test_visit_history_only_for_the_customers_own_appliance(tools):
     assert call(tools, "get_visit_history", "C-1001", appliance_id="A-2003").error_code == "NOT_OWNER"
     fridge = call(tools, "get_visit_history", "C-1001", appliance_id="A-2002")      # one booked visit, no repairs
     assert fridge.ok and [v["status"] for v in fridge.data["visits"]] == ["booked"]
+
+
+def test_unsuitable_technician_error_names_the_slots_that_would_work(tools):
+    """Colab MS-05/MS-06: the agent kept proposing technicians who do not service the appliance."""
+    r = call(tools, "propose_booking", "C-1003", appliance_id="A-2007", slot_id="S-20261209-T501-M")
+    assert r.error_code == "SLOT_NOT_SUITABLE" and "S-20261209-T502-M" in r.error
+    assert r.data["suitable_slots"] == ["S-20261209-T502-M"]
+
+
+# ------------------------------------------------------------------ manager on the seed (full-plan run fixes)
+def manager(tools, script):
+    import json as _json
+    from servicemate.agent.react import ReActAgent
+    from servicemate.agent.verifier import Verifier
+    from servicemate.conversation.manager import ConversationManager
+    from servicemate.fakes import FakeBudget, FakeLLM, FakeMemory
+    llm = FakeLLM([s if isinstance(s, str) else _json.dumps(s) for s in script])
+    return ConversationManager(llm, tools.repo, tools, ReActAgent(llm, tools, tools.telemetry), FakeMemory(),
+                               FakeBudget(), Verifier(), tools.telemetry, {}, now_fn=lambda: S.DEFAULT_TODAY)
+
+
+def parsed(intent, **slots):
+    return {"intent": intent, "slots": slots, "missing_slots": [], "secondary_intents": [], "memory_candidates": [],
+            "needs_agent": True}
+
+
+def test_md03_a_time_window_the_customer_never_named_is_asked_for(tools):
+    mgr = manager(tools, [parsed("book_visit", appliance_id="A-2007", date="2026-12-06", time_window="afternoon")])
+    t = mgr.handle_turn("C-1003", "S1", "Can you send someone to look at my fridge A-2007 tomorrow?")
+    assert t["route"] == "clarify" and "time window" in t["reply"]
+
+
+def test_md04_my_visit_with_two_booked_visits_is_asked_for(tools):
+    mgr = manager(tools, [parsed("cancel_visit", visit_id="V-3002")])
+    t = mgr.handle_turn("C-1001", "S1", "I need to cancel my visit.")
+    assert t["route"] == "clarify" and "V-3001" in t["reply"] and "V-3002" in t["reply"]
+    assert not tools.repo.conn.execute("SELECT COUNT(*) FROM pending_actions").fetchone()[0]
+
+
+def test_my_oven_visit_is_the_only_booked_one_so_it_is_used(tools):
+    script = [parsed("visit_status", appliance_id="A-2004", visit_id="V-3001"),       # model picked the wrong one
+              {"action": "get_visit_status", "args": {"visit_id": "V-3002"}},
+              {"final": "Visit V-3002 is booked on 2026-12-10 (afternoon)."}]
+    t = manager(tools, script).handle_turn("C-1001", "S1", "When is my oven A-2004 visit?")
+    assert t["route"] == "agent" and "V-3002" in t["reply"]
+    assert '"visit_id": "V-3002"' in tools.repo.conn.execute(
+        "SELECT scratchpad_json FROM agent_runs ORDER BY rowid DESC").fetchone()[0]   # the agent was told V-3002
+
+
+def test_ms05_a_different_window_is_said_before_the_question(tools):
+    script = [parsed("book_visit", appliance_id="A-2007", date="2026-12-09", time_window="evening"),
+              {"action": "check_availability", "args": {"date": "2026-12-09", "appliance_type": "fridge"}},
+              {"action": "propose_booking", "args": {"appliance_id": "A-2007", "slot_id": "S-20261209-T502-M"}}]
+    t = manager(tools, script).handle_turn("C-1003", "S1", "Book my fridge A-2007 on 9 December evening.")
+    assert t["reply"].startswith("2026-12-09 (evening) isn't available. I can book a technician visit")
+    assert "(morning)" in t["reply"]
+
+
+def test_fi04_a_second_yes_says_the_booking_is_already_done(tools):
+    script = [parsed("book_visit", appliance_id="A-2006", date="2026-12-15", time_window="afternoon"),
+              {"action": "propose_booking", "args": {"appliance_id": "A-2006", "slot_id": "S-20261215-T501-A"}}]
+    mgr = manager(tools, script)
+    mgr.handle_turn("C-1003", "S1", "Book my washer A-2006 for 15 December afternoon.")
+    done = mgr.handle_turn("C-1003", "S1", "Yes.")
+    again = mgr.handle_turn("C-1003", "S1", "Yes.")
+    assert done["reply"].startswith("Done - ") and again["reply"].startswith("That's already done - ")
+    assert "booked" in again["reply"] and visit_count(tools) == len(S.VISITS) + 1

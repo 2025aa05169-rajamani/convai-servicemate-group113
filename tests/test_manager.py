@@ -41,14 +41,15 @@ def test_book_flow_requires_explicit_yes(registry, log, repo):
     assert len(repo.list_visits(C1)) == 2 and t2["state"]["stage"] == "IDLE"
 
     t3 = mgr.handle_turn(C1, "S1", "yes")                      # repeated yes must not book again
-    assert "nothing waiting" in t3["reply"].lower() and len(repo.list_visits(C1)) == 2
+    assert t3["reply"].startswith("That's already done - your technician visit V-5003")   # FI-04
+    assert len(repo.list_visits(C1)) == 2
 
 
 def test_no_withdraws_pending_change(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
-    mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    mgr.handle_turn(C1, "S1", "book my washer 10 Dec morning")
     t = mgr.handle_turn(C1, "S1", "no")
     assert "haven't made any change" in t["reply"] and len(repo.list_visits(C1)) == 1
     assert repo.get_slot("SL-001")["booked"] == 0
@@ -83,7 +84,7 @@ def test_tool_outage_never_claims_success(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "check_availability", "args": {"date": "2026-12-10"}})]
     mgr, _ = make(registry, log, repo, script)
-    t = mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    t = mgr.handle_turn(C1, "S1", "book my washer 10 Dec morning")
     assert "Nothing was changed" in t["reply"] and len(repo.list_visits(C1)) == 1
 
 
@@ -104,7 +105,7 @@ def test_pending_confirmation_survives_restart(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
-    mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    mgr.handle_turn(C1, "S1", "book my washer 10 Dec morning")
     mgr_restarted, _ = make(registry, log, repo, [])           # new manager object, same DB (state is in SQLite)
     t = mgr_restarted.handle_turn(C1, "S1", "yes")
     assert "booked" in t["reply"] and len(repo.list_visits(C1)) == 2

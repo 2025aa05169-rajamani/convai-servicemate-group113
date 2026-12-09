@@ -35,6 +35,7 @@ SLOT_LABELS = {"appliance_id": "the appliance ID", "date": "your preferred date 
                "time_window": "a time window (morning, afternoon or evening)",
                "visit_id": "the visit ID (e.g. V-5001)"}
 
+_APPLIANCE_ID_RE = re.compile(r"A-\d{3,}", re.I)
 REFUSAL = ("I'm sorry, I can only help with appliance repair: warranty checks, booking, rescheduling or "
            "cancelling technician visits, and remembering your service preferences. Is there something like "
            "that I can help you with?")
@@ -58,6 +59,10 @@ NO_RE = re.compile(r"^\s*(?:actually[\s,]+)?(?:no|n|nope|nah|don'?t|do not|stop|
 WRITE_INTENTS = {"book_visit", "cancel_visit", "reschedule"}   # turns that ask for a change to a booking
 FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
 # "at my usual time", "same time as before": the customer points at their saved preferred_window.
+# A time window the customer named ("morning", "evenings", "tonight", "3 pm"). The parse model fills
+# time_window from memory or thin air (Colab MD-03: "tomorrow" came back as afternoon), so code checks it.
+WINDOW_SAID_RE = re.compile(r"\b(?:morning|afternoon|evening|tonight|night)s?\b|\bnoon\b|\b\d{1,2}\s*[ap]\.?m\b", re.I)
+NOTHING_PENDING = "There's nothing waiting for your confirmation right now."
 USUAL_TIME_RE = re.compile(r"\b(?:usual|normal|regular|preferred)\s+(?:time|window|slot)\b|\bsame time\b|"
                            r"\bas (?:usual|always)\b", re.I)
 
@@ -171,7 +176,7 @@ class ConversationManager:
             self._withdraw(state, clear_slots=False)     # customer moved on: drop the pending change
             prefix = "I've dropped the pending request - nothing was changed. "
         elif decision in ("yes", "no"):
-            return "There's nothing waiting for your confirmation right now.", "no_pending"
+            return self._nothing_pending(state), "no_pending"
         memory = self._retrieve_memory(state.customer_id, user_text)
         history = self.short_term.build(state)
         parsed = self._parse(state, user_text, history, memory, now)
@@ -185,7 +190,7 @@ class ConversationManager:
         if outcome.action == "refuse":                              # business rule (e.g. cancel < 24h)
             return prefix + (outcome.message or ""), "refuse_rule"
         rejected = {_VIOLATION_SLOT.get(error_code(e)) for e in outcome.errors}
-        for k, v in parsed.slots.model_dump().items():
+        for k, v in self._said_slots(state, parsed.slots.model_dump(), user_text).items():
             if v and k not in rejected:
                 state.slots[k] = v                                  # known details are never asked twice
         if outcome.reason == "rule":                                # e.g. past date, unknown visit id
@@ -200,7 +205,7 @@ class ConversationManager:
         if intent == "out_of_scope":
             return prefix + REFUSAL, "refuse"
         if intent in ("confirm_yes", "confirm_no"):
-            return prefix + "There's nothing waiting for your confirmation right now.", "no_pending"
+            return prefix + self._nothing_pending(state), "no_pending"
         if intent in ("memory_query", "memory_update", "forget"):
             return prefix + self._memory_turn(state, parsed, now, intent, user_text), "memory"
         if intent in ("faq", "chitchat"):
@@ -280,6 +285,42 @@ class ConversationManager:
         if window in TIME_WINDOWS:
             state.slots["time_window"] = window
 
+    def _said_slots(self, state, slots: dict, user_text: str) -> dict:
+        """Drop details the customer never gave (Colab MD-03 / MD-04), so they are asked, not guessed.
+
+        time_window: kept only if the message names a window (or a usual time, which _usual_time resolves).
+        visit_id: kept if the message names it; otherwise only the customer's single booked visit (for the
+        appliance mentioned, when there is one) is used - "my washer visit" is clear, "my visit" with two
+        booked visits is not."""
+        slots = dict(slots)
+        if slots.get("time_window") and not (WINDOW_SAID_RE.search(user_text) or USUAL_TIME_RE.search(user_text)):
+            slots["time_window"] = None
+        vid = slots.get("visit_id")
+        if vid and str(vid).upper() not in user_text.upper():
+            slots["visit_id"] = self._only_booked_visit(state, slots.get("appliance_id")
+                                                        or state.slots.get("appliance_id"))
+        return slots
+
+    def _booked_visits(self, customer_id: str) -> list[dict]:
+        try:
+            return [v for v in self.repo.list_visits(customer_id) if v.get("status") == "booked"]
+        except AttributeError:                                      # minimal repos in some unit tests
+            return []
+
+    def _only_booked_visit(self, state, appliance_id) -> str | None:
+        booked = self._booked_visits(state.customer_id)
+        if appliance_id and _APPLIANCE_ID_RE.fullmatch(str(appliance_id)):
+            booked = [v for v in booked if v["appliance_id"] == appliance_id]
+        return booked[0]["visit_id"] if len(booked) == 1 else None
+
+    def _nothing_pending(self, state) -> str:
+        """A yes with nothing to confirm. Right after a change was made (a double "Yes.", FI-04) it repeats
+        what was done, so the customer knows it went through once."""
+        last = state.history[-1]["content"] if state.history and state.history[-1].get("role") == "assistant" else ""
+        if last.startswith("Done - "):
+            return "That's already done - " + last[len("Done - "):] + " Nothing else is waiting for your confirmation."
+        return NOTHING_PENDING
+
     def _ask_for(self, state, intent: str, missing: list[str]) -> str:
         what = " and ".join(SLOT_LABELS[m] for m in missing)
         text = f"To go ahead I still need {what}."
@@ -289,6 +330,9 @@ class ConversationManager:
             if res.ok:
                 text += " Your registered appliances: " + "; ".join(
                     f"{a['appliance_id']} ({a['brand']} {a['type']})" for a in res.data["appliances"]) + "."
+        if "visit_id" in missing and (booked := self._booked_visits(state.customer_id)):
+            text += " Your booked visits: " + "; ".join(
+                f"{v['visit_id']} ({v['appliance_id']}, {v['date']} {v['time_window']})" for v in booked) + "."
         return text
 
     # ================================================================== agent run
@@ -308,7 +352,7 @@ class ConversationManager:
             state.pending_action = PendingAction(tool=pend["tool"], args={}, token=tr.pending_token,
                                                  expires_at=pend["expires_at"])
             state.move_to(Stage.AWAITING_CONFIRM)
-            return tr.data["confirm_text"]                          # grounded text from the tool
+            return self._not_as_asked(state, tr.data) + tr.data["confirm_text"]   # grounded text from the tool
         if result.status == "done":
             dup = next((r for r in result.tool_results if r.duplicate and r.data.get("done_text")), None)
             write = any(i in WRITE_INTENTS for i in intents)
@@ -322,6 +366,17 @@ class ConversationManager:
         if result.status == "step_limit":
             return "I wasn't able to finish that - nothing was changed. Could you give me a bit more detail?"
         return result.final_text or "I'm sorry - I couldn't complete that. Nothing was changed."
+
+    @staticmethod
+    def _not_as_asked(state, proposal: dict) -> str:
+        """The agent proposed another date or window than the customer asked for (no free slot then). Say so
+        before the question, so the change is not slipped in silently (Colab MS-05)."""
+        want_date, want_window = state.slots.get("date"), state.slots.get("time_window")
+        got_date, got_window = proposal.get("date"), proposal.get("time_window")
+        if not got_date or ((not want_date or want_date == got_date) and (not want_window or want_window == got_window)):
+            return ""
+        asked = f"{want_date or got_date}" + (f" ({want_window})" if want_window else "")
+        return f"{asked} isn't available. "
 
     # ================================================================== confirmed execution
     def _execute_pending(self, state, now, user_text: str) -> str:
