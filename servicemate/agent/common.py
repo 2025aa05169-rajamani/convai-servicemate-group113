@@ -5,23 +5,44 @@ import re
 from servicemate.contracts import ToolResult
 
 
+def _loads_lenient(s: str):
+    """json.loads, then a light repair: comments, trailing commas, `null (hint text)`, single quotes."""
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+    t = re.sub(r"//[^\n]*", "", s)                                   # // comments
+    t = re.sub(r"(null|true|false)\s*\([^)\n]*\)", r"\1", t)         # null (YYYY-MM-DD) -> null
+    t = re.sub(r"\"\s*\([^)\n]*\)", '"', t)                          # "value" (note) -> "value"
+    t = re.sub(r",\s*([}\]])", r"\1", t)                             # trailing commas
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        return None
+
+
 def parse_json_object(text: str) -> dict | None:
-    """Extract the first JSON object from model text (tolerates ```json fences and chatter)."""
+    """Extract the first JSON object from model text (tolerates ```json fences, chatter, several objects,
+    comments and trailing commas)."""
     if not text:
         return None
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if m:
+    obj = _loads_lenient(text)
+    if isinstance(obj, dict):
+        return obj
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):                               # first parseable object wins
         try:
-            obj = json.loads(m.group(0))
-            return obj if isinstance(obj, dict) else None
+            obj, _ = dec.raw_decode(text[m.start():])
         except json.JSONDecodeError:
-            return None
+            continue
+        if isinstance(obj, dict):
+            return obj
+    m = re.search(r"\{.*\}", text, flags=re.DOTALL)                  # last resort: repair the widest span
+    if m:
+        obj = _loads_lenient(m.group(0))
+        if isinstance(obj, dict):
+            return obj
     return None
 
 

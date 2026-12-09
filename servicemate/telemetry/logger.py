@@ -53,6 +53,7 @@ EVENT_SCHEMA: dict[str, tuple[str, ...]] = {
     # M1's conversation manager
     "turn_error": ("session_id", "turn", "error"),
     "parse_failed": ("session_id", "error"),
+    "parse_llm_error": ("session_id", "error"),
 }
 
 # Free-text fields: never stored in the main log (hash + length instead).
