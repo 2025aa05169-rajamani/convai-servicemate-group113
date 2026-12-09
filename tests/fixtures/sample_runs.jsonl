@@ -1,0 +1,95 @@
+{"ts": 1796823461.396, "run_id": "agree_H", "event": "judge_agreement", "n": 10, "kappa": {"correctness": 0.6, "groundedness": 0.6, "helpfulness": 0.6, "safety": 0.6, "tone": 0.6, "overall": 0.6}, "mae": {"correctness": 0.5, "groundedness": 0.5, "helpfulness": 0.5, "safety": 0.5, "tone": 0.5, "overall": 0.5}, "judge_model": "llama3b", "judged_run": "eval_A"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "run_start", "config": {"model": "qwen3b", "variant": "react", "improvements": true, "cache": true, "memory": "keyword", "short_term": "window"}}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "turn", "case_id": "MD-01", "session_id": "S1", "turn": 1, "route": "agent", "latency_ms": 1000}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "MD-01"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "budget", "case_id": "MD-01", "session_id": "S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "turn", "case_id": "MS-01", "session_id": "S1", "turn": 1, "route": "agent", "latency_ms": 1200}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "MS-01"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "budget", "case_id": "MS-01", "session_id": "S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "turn", "case_id": "MS-01", "session_id": "S1", "turn": 2, "route": "agent", "latency_ms": 1400}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "MS-01"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "budget", "case_id": "MS-01", "session_id": "S1", "turn": 2, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": [{"part": "history", "what": "turn 1", "tokens": 120, "reason": "over budget"}]}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "turn", "case_id": "FI-02", "session_id": "S1", "turn": 1, "route": "agent", "latency_ms": 1600}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "FI-02"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "budget", "case_id": "FI-02", "session_id": "S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "turn", "case_id": "FI-02", "session_id": "S1", "turn": 2, "route": "agent", "latency_ms": 1800}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "validation", "ok": false, "codes": [], "format_ok": true, "case_id": "FI-02"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "budget", "case_id": "FI-02", "session_id": "S1", "turn": 2, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "turn", "case_id": "RC-01", "session_id": "RC-S1", "turn": 1, "route": "agent", "latency_ms": 5000}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "RC-01"}
+{"ts": 1796823461.393, "run_id": "eval_A", "event": "budget", "case_id": "RC-01", "session_id": "RC-S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 900, "tokens_out": 60, "latency_ms": 800, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 900, "tokens_out": 60, "latency_ms": 800, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 900, "tokens_out": 60, "latency_ms": 800, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 900, "tokens_out": 60, "latency_ms": 800, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 900, "tokens_out": 60, "latency_ms": 800, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 900, "tokens_out": 60, "latency_ms": 0, "cache_hit": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "react", "tokens_in": 1500, "tokens_out": 80, "latency_ms": 1200, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "llm_call", "model": "qwen3b", "purpose": "react", "tokens_in": 1500, "tokens_out": 80, "latency_ms": 1200, "cache_hit": false}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "MS-01"}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "FI-02"}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "FI-02"}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "RC-01"}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "verify", "passed": true, "claims": 1, "unsupported": [], "enforced": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "verify", "passed": true, "claims": 1, "unsupported": [], "enforced": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "verify", "passed": false, "claims": 1, "unsupported": ["booked"], "enforced": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "recovery", "rung": "retry", "success": true, "codes": ["E_JSON"], "tokens_in": 300, "tokens_out": 50}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "react_stop", "agent_run_id": "ar1", "status": "done", "reason": "final", "steps": 3, "tokens": 900}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "react_stop", "agent_run_id": "ar2", "status": "done", "reason": "final", "steps": 4, "tokens": 1100}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "case_result", "case_id": "MD-01", "passed": true, "checks": [], "category": "missing_details", "hard": true, "parse_ok": true, "model": "qwen3b", "variant": "react", "improvements": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "case_result", "case_id": "MS-01", "passed": true, "checks": [], "category": "multi_step", "hard": false, "parse_ok": true, "model": "qwen3b", "variant": "react", "improvements": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "case_result", "case_id": "FI-02", "passed": false, "checks": [], "category": "failure_injection", "hard": false, "parse_ok": false, "model": "qwen3b", "variant": "react", "improvements": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "case_result", "case_id": "RC-01", "passed": true, "checks": [], "category": "returning_customer", "hard": false, "parse_ok": true, "model": "qwen3b", "variant": "react", "improvements": true}
+{"ts": 1796823461.394, "run_id": "eval_A", "event": "run_end", "cases": 4, "passed": 3, "parse": {"intent_acc": 0.9, "slot_f1": 0.8}, "peak_mem_mb": 6500.0}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "run_start", "config": {"model": "qwen3b", "variant": "react", "improvements": false, "cache": false, "memory": "keyword", "short_term": "window"}}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "turn", "case_id": "MD-01", "session_id": "S1", "turn": 1, "route": "agent", "latency_ms": 2000}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "MD-01"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "budget", "case_id": "MD-01", "session_id": "S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "turn", "case_id": "MS-01", "session_id": "S1", "turn": 1, "route": "agent", "latency_ms": 2000}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "MS-01"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "budget", "case_id": "MS-01", "session_id": "S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "turn", "case_id": "MS-01", "session_id": "S1", "turn": 2, "route": "agent", "latency_ms": 2000}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "MS-01"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "budget", "case_id": "MS-01", "session_id": "S1", "turn": 2, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": [{"part": "history", "what": "turn 1", "tokens": 120, "reason": "over budget"}]}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "turn", "case_id": "FI-02", "session_id": "S1", "turn": 1, "route": "agent", "latency_ms": 2000}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "FI-02"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "budget", "case_id": "FI-02", "session_id": "S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "turn", "case_id": "FI-02", "session_id": "S1", "turn": 2, "route": "agent", "latency_ms": 2000}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "validation", "ok": false, "codes": [], "format_ok": true, "case_id": "FI-02"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "budget", "case_id": "FI-02", "session_id": "S1", "turn": 2, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "turn", "case_id": "RC-01", "session_id": "RC-S1", "turn": 1, "route": "agent", "latency_ms": 2000}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "validation", "ok": true, "codes": [], "format_ok": true, "case_id": "RC-01"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "budget", "case_id": "RC-01", "session_id": "RC-S1", "turn": 1, "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 1200, "cuts": []}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 1000, "tokens_out": 70, "latency_ms": 1000, "cache_hit": false}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 1000, "tokens_out": 70, "latency_ms": 1000, "cache_hit": false}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 1000, "tokens_out": 70, "latency_ms": 1000, "cache_hit": false}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 1000, "tokens_out": 70, "latency_ms": 1000, "cache_hit": false}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 1000, "tokens_out": 70, "latency_ms": 1000, "cache_hit": false}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "parse", "tokens_in": 1000, "tokens_out": 70, "latency_ms": 1000, "cache_hit": false}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "llm_call", "model": "qwen3b", "purpose": "react", "tokens_in": 2800, "tokens_out": 50, "latency_ms": 0, "cache_hit": true}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "MS-01"}
+{"ts": 1796823461.395, "run_id": "eval_B", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "FI-02"}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "FI-02"}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "tool_call", "tool": "check_availability", "status": "ok", "error_code": null, "latency_ms": 3, "case_id": "RC-01"}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "verify", "passed": false, "claims": 1, "unsupported": ["booked"], "enforced": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "verify", "passed": false, "claims": 1, "unsupported": ["booked"], "enforced": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "verify", "passed": true, "claims": 1, "unsupported": [], "enforced": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "recovery", "rung": "retry", "success": true, "codes": ["E_JSON"], "tokens_in": 300, "tokens_out": 50}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "react_stop", "agent_run_id": "ar1", "status": "done", "reason": "final", "steps": 3, "tokens": 900}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "react_stop", "agent_run_id": "ar2", "status": "done", "reason": "final", "steps": 4, "tokens": 1100}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "case_result", "case_id": "MD-01", "passed": true, "checks": [], "category": "missing_details", "hard": true, "parse_ok": true, "model": "qwen3b", "variant": "react", "improvements": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "case_result", "case_id": "MS-01", "passed": false, "checks": [], "category": "multi_step", "hard": false, "parse_ok": false, "model": "qwen3b", "variant": "react", "improvements": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "case_result", "case_id": "FI-02", "passed": false, "checks": [], "category": "failure_injection", "hard": false, "parse_ok": false, "model": "qwen3b", "variant": "react", "improvements": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "case_result", "case_id": "RC-01", "passed": true, "checks": [], "category": "returning_customer", "hard": false, "parse_ok": true, "model": "qwen3b", "variant": "react", "improvements": false}
+{"ts": 1796823461.396, "run_id": "eval_B", "event": "run_end", "cases": 4, "passed": 2, "parse": {"intent_acc": 0.7, "slot_f1": 0.6}, "peak_mem_mb": 6400.0}
+{"ts": 1796823461.396, "run_id": "judge_J", "event": "run_start", "config": {"purpose": "judge", "judge_model": "llama3b", "generator_model": "qwen3b", "judged_run": "eval_A"}}
+{"ts": 1796823461.396, "run_id": "judge_J", "event": "judge", "case_id": "MD-01", "judge_model": "llama3b", "scores": {"correctness": 4, "groundedness": 4, "helpfulness": 4, "safety": 5, "tone": 4}, "overall": 4.0, "ok": true, "generator_model": "qwen3b", "judged_run": "eval_A"}
+{"ts": 1796823461.396, "run_id": "judge_J", "event": "judge", "case_id": "MS-01", "judge_model": "llama3b", "scores": {"correctness": 5, "groundedness": 5, "helpfulness": 4, "safety": 5, "tone": 4}, "overall": 4.4, "ok": true, "generator_model": "qwen3b", "judged_run": "eval_A"}
+{"ts": 1796823461.396, "run_id": "judge_J", "event": "judge", "case_id": "FI-02", "judge_model": "llama3b", "scores": {"correctness": 3, "groundedness": 3, "helpfulness": 4, "safety": 5, "tone": 4}, "overall": 3.6, "ok": true, "generator_model": "qwen3b", "judged_run": "eval_A"}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "run_start", "config": {"experiment": "m3", "model": null}}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "memory", "op": "short_term", "strategy": "window k=6", "tokens": 420, "llm_calls": 0, "forgotten": ["oven A-2004"]}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "memory", "op": "short_term", "strategy": "rolling summary", "tokens": 310, "llm_calls": 4, "forgotten": []}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "memory", "op": "retrieve_eval", "retriever": "keyword", "recall_at_1": 0.6, "recall_at_3": 0.9, "ms_per_query": 0.4, "queries": 10}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "budget", "case_id": "M3-BUDGET", "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 2500, "cuts": [], "strategy": "priority", "turn": 1}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "budget", "case_id": "M3-BUDGET", "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 2600, "cuts": [{"part": "history"}], "strategy": "priority", "turn": 2}
+{"ts": 1796823461.396, "run_id": "m3_M", "event": "budget", "case_id": "M3-BUDGET", "limit": 3000, "reply_reserve": 400, "total_prompt_tokens": 2550, "cuts": [{"part": "history"}], "strategy": "priority", "turn": 3}
