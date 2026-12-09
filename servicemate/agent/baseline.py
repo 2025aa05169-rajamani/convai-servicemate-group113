@@ -11,6 +11,7 @@ import re
 from servicemate.agent.common import observation, parse_json_object, simple_build
 from servicemate.agent.react import HONEST_FAILURE, AgentResult
 from servicemate.contracts import ToolResult
+from servicemate.llm.gen_settings import gen_kwargs
 from servicemate.tools.registry import TRANSIENT_CODES
 
 PLAN_INSTRUCTIONS = (
@@ -45,8 +46,7 @@ class PlanExecuteBaseline:
 
     def _chat(self, parts: dict, prompt_builder, purpose: str, max_tokens: int):
         messages = prompt_builder.build_prompt(parts)[0] if prompt_builder else simple_build(parts)
-        return self.llm.chat(messages, temperature=0.0, json_mode=(purpose == "plan"),
-                             max_tokens=max_tokens, purpose=purpose)
+        return self.llm.chat(messages, **gen_kwargs(purpose, max_tokens=max_tokens))
 
     def run(self, state, parsed_turn, prompt_builder=None, *, user_text: str = "", history: list | None = None,
             memory: list | None = None, state_summary: str = "") -> AgentResult:

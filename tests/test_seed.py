@@ -18,8 +18,7 @@ def db():
 
 
 class SqliteRuleRepo:
-    """Customer-scoped RuleRepo (M2's validator protocol) over the seeded DB. It aliases
-    time_window AS window because M2's validators still read `window`."""
+    """Customer-scoped RuleRepo (M2's validator protocol) over the seeded DB."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -30,14 +29,17 @@ class SqliteRuleRepo:
         return dict(r) if r else None
 
     def _visit(self, where, args):
-        r = self.conn.execute("SELECT v.*, s.date, s.time_window, s.time_window AS window FROM visits v JOIN slots s USING (slot_id) "
+        r = self.conn.execute("SELECT v.*, s.date, s.time_window FROM visits v JOIN slots s USING (slot_id) "
                               f"WHERE {where}", args).fetchone()
         return dict(r) if r else None
 
     def get_visit(self, customer_id, visit_id):
         return self._visit("v.visit_id=? AND v.customer_id=?", (visit_id, customer_id))
 
-    def active_visit_for(self, customer_id, appliance_id):
+    def list_appliances(self, customer_id):
+        return [dict(r) for r in self.conn.execute("SELECT * FROM appliances WHERE customer_id=?", (customer_id,))]
+
+    def active_visit_for_appliance(self, customer_id, appliance_id):
         return self._visit("v.customer_id=? AND v.appliance_id=? AND v.status='booked'",
                            (customer_id, appliance_id))
 

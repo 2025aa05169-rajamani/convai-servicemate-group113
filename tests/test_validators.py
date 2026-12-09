@@ -24,14 +24,14 @@ def repo():
             "A-2003": {"customer_id": OTHER, "type": "ac"},
         },
         visits={
-            "V-3001": {"customer_id": CUST, "appliance_id": "A-2002", "status": "scheduled",
-                       "date": "2026-12-06", "window": "morning"},       # tomorrow 09:00 -> 23h away
-            "V-3002": {"customer_id": CUST, "appliance_id": "A-2004", "status": "scheduled",
-                       "date": "2026-12-10", "window": "afternoon"},
+            "V-3001": {"customer_id": CUST, "appliance_id": "A-2002", "status": "booked",
+                       "date": "2026-12-06", "time_window": "morning"},       # tomorrow 09:00 -> 23h away
+            "V-3002": {"customer_id": CUST, "appliance_id": "A-2004", "status": "booked",
+                       "date": "2026-12-10", "time_window": "afternoon"},
             "V-3003": {"customer_id": CUST, "appliance_id": "A-2001", "status": "completed",
-                       "date": "2026-11-20", "window": "morning"},
-            "V-3004": {"customer_id": OTHER, "appliance_id": "A-2003", "status": "scheduled",
-                       "date": "2026-12-12", "window": "evening"},
+                       "date": "2026-11-20", "time_window": "morning"},
+            "V-3004": {"customer_id": OTHER, "appliance_id": "A-2003", "status": "booked",
+                       "date": "2026-12-12", "time_window": "evening"},
         })
 
 
@@ -130,6 +130,44 @@ def test_other_customers_appliance_looks_unknown(repo):
 def test_other_customers_visit_looks_unknown(repo):
     assert codes(tp("visit_status", visit_id="V-3004"), repo) == ["VISIT_NOT_FOUND"]
     assert codes(tp("visit_status", visit_id="V-3004"), repo, customer=OTHER) == []
+
+
+def test_legacy_window_key_still_read(repo):
+    repo.visits["V-3001"]["window"] = repo.visits["V-3001"].pop("time_window")
+    assert codes(tp("cancel_visit", visit_id="V-3001"), repo) == ["CANCEL_TOO_LATE"]
+
+
+# ----------------------------------------------------------------------------- appliance types
+@pytest.mark.parametrize("value,expected", [
+    ("washer", "A-2001"), ("my washing machine", "A-2001"), ("Refrigerator", "A-2002"), ("the oven", "A-2004"),
+])
+def test_appliance_type_resolves_to_own_id(repo, value, expected):
+    p = tp("check_warranty", appliance_id=value)
+    assert codes(p, repo) == [] and p.slots.appliance_id == expected
+
+
+def test_type_customer_does_not_own_becomes_missing(repo):
+    p = tp("book_visit", appliance_id="dishwasher", date="2026-12-08", time_window="morning")
+    assert codes(p, repo) == [] and p.slots.appliance_id is None and p.missing_slots == ["appliance_id"]
+
+
+def test_ambiguous_type_becomes_missing(repo):
+    repo.appliances["A-2009"] = {"customer_id": CUST, "type": "washer"}
+    p = tp("check_warranty", appliance_id="washer")
+    assert codes(p, repo) == [] and p.slots.appliance_id is None and p.missing_slots == ["appliance_id"]
+
+
+def test_unknown_id_is_not_treated_as_a_type(repo):
+    p = tp("check_warranty", appliance_id="A-9999")
+    assert codes(p, repo) == ["APPLIANCE_NOT_FOUND"] and p.slots.appliance_id == "A-9999"
+
+
+def test_validators_accept_m1_repo():
+    """M1's db.repo.Repo satisfies RuleRepo: same method names and row keys."""
+    from servicemate.conversation.validators import RuleRepo
+    from servicemate.db.repo import Repo
+    for name in [n for n in vars(RuleRepo) if not n.startswith("_")]:
+        assert callable(getattr(Repo, name, None)), name
 
 
 # ----------------------------------------------------------------------------- visit rules

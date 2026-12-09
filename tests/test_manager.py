@@ -45,7 +45,7 @@ def test_book_flow_requires_explicit_yes(registry, log, repo):
 
 
 def test_no_withdraws_pending_change(registry, log, repo):
-    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
     mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
@@ -63,12 +63,12 @@ def test_missing_details_are_asked_not_guessed(registry, log, repo):
 
 def test_slots_persist_across_turns(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001"),
-              parse("book_visit", date="2026-12-10"),
+              parse("book_visit", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
     t1 = mgr.handle_turn(C1, "S1", "book my washer")
     assert "preferred date" in t1["reply"] and "appliance ID" not in t1["reply"]
-    t2 = mgr.handle_turn(C1, "S1", "10 Dec")                    # appliance is remembered, not asked again
+    t2 = mgr.handle_turn(C1, "S1", "10 Dec, morning")           # appliance is remembered, not asked again
     assert t2["state"]["stage"] == "AWAITING_CONFIRM"
 
 
@@ -80,7 +80,7 @@ def test_out_of_scope_is_refused_without_tools(registry, log, repo):
 
 def test_tool_outage_never_claims_success(registry, log, repo):
     registry.inject_failure("check_availability", "TIMEOUT")
-    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "check_availability", "args": {"date": "2026-12-10"}})]
     mgr, _ = make(registry, log, repo, script)
     t = mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
@@ -101,7 +101,7 @@ def test_malformed_parse_recovers_once_then_gives_up(registry, log, repo):
 
 
 def test_pending_confirmation_survives_restart(registry, log, repo):
-    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
     mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
