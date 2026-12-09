@@ -5,8 +5,8 @@ the resulting TurnParse and logs one `parse_case` event per case. All Task 2 num
 zero- vs few-shot, recovery, temperature) come from these logs via `summary`.
 
 Usage (from the project root):
-  python eval/run_parse_bench.py run --model qwen7b --prompt v1 --method zero --temperature 0 --recovery none
-  python eval/run_parse_bench.py run --model qwen7b --prompt v1 --method few  --recovery full --repeat 3 --temperature 0.7
+  python eval/run_parse_bench.py run --model qwen3b --prompt v1 --method zero --recovery none
+  python eval/run_parse_bench.py run --model qwen3b --prompt v1 --method few  --recovery full --repeat 3 --temperature 0.7
   python eval/run_parse_bench.py run --model oracle            # no GPU: gold answers, checks the scorer (100%)
   python eval/run_parse_bench.py summary logs/run_parse_A.jsonl logs/run_parse_B.jsonl
 
@@ -28,17 +28,18 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from servicemate import config  # noqa: E402
+from servicemate.agent.common import simple_build  # noqa: E402
 from servicemate.contracts import LLMResult  # noqa: E402
 from servicemate.conversation.recovery import RecoveryLadder  # noqa: E402
 from servicemate.conversation.schema import REQUIRED_SLOTS, TurnParse  # noqa: E402
 from servicemate.conversation.validators import TurnValidator, validate_format  # noqa: E402
 from servicemate.fakes import FakeRuleRepo  # noqa: E402
-from servicemate.prompts import build_parse_messages, load_fewshot, load_system_prompt  # noqa: E402
+from servicemate.llm.gen_settings import gen_kwargs  # noqa: E402
+from servicemate.prompts import customer_context, parse_system_prompt  # noqa: E402
 
 BENCH_PATH = os.path.join(ROOT, "eval", "parse_benchmark.yaml")
 RECOVERY_ORDERS = {"none": (), "repair": ("repair",), "retry": ("retry",), "full": ("retry", "repair")}
 SCORED_SLOTS = ("appliance_id", "date", "time_window", "visit_id", "issue")   # issue: presence only
-PARSE_MAX_TOKENS = 256
 
 
 # ------------------------------------------------------------------------------ benchmark data
@@ -52,25 +53,28 @@ def load_bench(path: str = BENCH_PATH) -> dict:
     return bench
 
 
-def render_context(bench: dict, customer_id: str) -> str:
-    """Customer data as the pipeline would put it in the prompt (only this customer's rows)."""
-    c = bench["customers"][customer_id]
-    types = {a["id"]: a["type"] for a in c["appliances"]}
-    apps = ", ".join(f"{a['id']} {a['type']} ({a['brand']})" for a in c["appliances"])
-    visits = "; ".join(f"{v['id']} {types.get(v['appliance_id'], v['appliance_id'])} {v['date']} "
-                       f"{v['window']} ({v['status']})" for v in c["visits"])
-    return f"Customer {customer_id}. Appliances: {apps}. Visits: {visits or 'none'}."
-
-
 def rule_repo(bench: dict) -> FakeRuleRepo:
+    """In-memory stand-in for M1's repo, built from the benchmark's customer rows."""
     appliances, visits = {}, {}
     for cid, c in bench["customers"].items():
         for a in c["appliances"]:
-            appliances[a["id"]] = {"customer_id": cid, "type": a["type"]}
+            appliances[a["appliance_id"]] = {"customer_id": cid, **{k: v for k, v in a.items() if k != "appliance_id"}}
         for v in c["visits"]:
-            visits[v["id"]] = {"customer_id": cid, "appliance_id": v["appliance_id"], "status": v["status"],
-                               "date": v["date"], "window": v["window"]}
+            visits[v["visit_id"]] = {"customer_id": cid, **{k: x for k, x in v.items() if k != "visit_id"}}
     return FakeRuleRepo(appliances, visits)
+
+
+def render_context(bench: dict, customer_id: str) -> str:
+    """Customer data exactly as the manager puts it in the prompt (only this customer's rows)."""
+    repo = rule_repo(bench)
+    return customer_context(customer_id, repo.list_appliances(customer_id), repo.list_visits(customer_id))
+
+
+def parse_messages(system: str, case: dict, context: str) -> list[dict]:
+    """Same layout as ConversationManager._parse: system, state (+ customer data), history, user."""
+    parts = {"system": system, "tools": [], "memory": [], "history": case["history"], "scratchpad": [],
+             "state": "stage=IDLE; intent=None; known_details={}\n" + context, "user": case["user"]}
+    return simple_build(parts)
 
 
 # ------------------------------------------------------------------------------ scoring
@@ -209,30 +213,32 @@ class OracleLLM:
 
 
 def run_bench(bench: dict, llm, telemetry, *, model: str, prompt: str = "v1", method: str = "zero",
-              temperature: float = 0.0, recovery: str = "none", repeat: int = 1, json_mode: bool = False,
-              max_tokens: int = PARSE_MAX_TOKENS, case_ids: list[str] | None = None,
+              temperature: float | None = None, recovery: str = "none", repeat: int = 1,
+              json_mode: bool | None = None, max_tokens: int | None = None, case_ids: list[str] | None = None,
               debug_path: str | None = None, use_cache: bool = True) -> list[dict]:
+    """Generation settings default to the pipeline's (gen_settings "parse"); pass a value to override."""
+    if method not in ("zero", "few"):
+        raise ValueError(f"unknown method {method!r}")
     today = datetime.fromisoformat(bench["today"])
     customer = bench["customer"]
     context = render_context(bench, customer)
-    system = load_system_prompt(prompt, today)
-    if method == "few":
-        system += "\n\n" + load_fewshot(today)
-    elif method != "zero":
-        raise ValueError(f"unknown method {method!r}")
+    system, prompt_used = parse_system_prompt(prompt, today, fewshot=(method == "few"))
+    if prompt_used.split("+")[0] != prompt:
+        raise ValueError(f"system_{prompt}.md is still a stub; write it before benchmarking it")
     ladder = RecoveryLadder(llm, TurnValidator(rule_repo(bench)), telemetry, order=RECOVERY_ORDERS[recovery])
     cases = [c for c in bench["cases"] if not case_ids or c["id"] in case_ids]
-    cfg = {"model": model, "prompt_version": prompt, "method": method, "temperature": temperature,
-           "recovery": recovery, "json_mode": json_mode, "bench_version": bench["version"]}
+    overrides = {k: v for k, v in (("temperature", temperature), ("json_mode", json_mode),
+                                   ("max_tokens", max_tokens)) if v is not None}
+    chat_kw = gen_kwargs("parse", **overrides)
+    cfg = {"model": model, "prompt_version": prompt, "method": method, "temperature": chat_kw["temperature"],
+           "recovery": recovery, "json_mode": chat_kw["json_mode"], "bench_version": bench["version"]}
     telemetry.log("parse_run", n_cases=len(cases), repeat=repeat, system_chars=len(system), **cfg)
-
-    chat_kw = {"temperature": temperature, "json_mode": json_mode, "max_tokens": max_tokens, "purpose": "parse"}
     if not use_cache:
         chat_kw["use_cache"] = False
     records = []
     for rep in range(repeat):
         for case in cases:
-            msgs = build_parse_messages(system, case["user"], context=context, history=case["history"])
+            msgs = parse_messages(system, case, context)
             res = llm.chat(msgs, case_id=case["id"], **chat_kw)
             raw_ok = validate_format(res.text)[0] is not None
             out = ladder.handle(msgs, res.text, customer, today, case_id=case["id"])
@@ -303,11 +309,12 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--model", default=config.DEFAULT_MODEL, help=f"{sorted(config.MODELS)} or 'oracle'")
     r.add_argument("--prompt", default="v1")
     r.add_argument("--method", choices=["zero", "few"], default="zero")
-    r.add_argument("--temperature", type=float, default=0.0)
+    r.add_argument("--temperature", type=float, default=None, help="default: pipeline setting for parse")
     r.add_argument("--recovery", choices=sorted(RECOVERY_ORDERS), default="none")
     r.add_argument("--repeat", type=int, default=1, help="repeat all cases (variance at temperature > 0)")
-    r.add_argument("--json-mode", action="store_true", help="LLMClient json_mode (extra JSON-only instruction)")
-    r.add_argument("--max-tokens", type=int, default=PARSE_MAX_TOKENS)
+    r.add_argument("--json-mode", choices=["on", "off"], default=None,
+                   help="LLMClient json_mode (extra JSON-only instruction); default: pipeline setting")
+    r.add_argument("--max-tokens", type=int, default=None, help="default: pipeline setting for parse")
     r.add_argument("--case", action="append", dest="cases", help="run only these case ids (repeatable)")
     r.add_argument("--no-cache", action="store_true")
     r.add_argument("--bench", default=BENCH_PATH)
@@ -326,8 +333,8 @@ def main(argv: list[str] | None = None) -> None:
 
     from servicemate.telemetry.logger import Telemetry
     bench = load_bench(args.bench)
-    run_id = (f"parse_{args.model}_{args.prompt}_{args.method}_t{args.temperature:g}_{args.recovery}_"
-              f"{uuid.uuid4().hex[:6]}")
+    temp = args.temperature if args.temperature is not None else gen_kwargs("parse")["temperature"]
+    run_id = f"parse_{args.model}_{args.prompt}_{args.method}_t{temp:g}_{args.recovery}_{uuid.uuid4().hex[:6]}"
     telemetry = Telemetry(run_id, config.LOG_DIR)
     if args.model == "oracle":
         llm = OracleLLM(bench)
@@ -338,7 +345,8 @@ def main(argv: list[str] | None = None) -> None:
     os.makedirs(debug_dir, exist_ok=True)
     records = run_bench(bench, llm, telemetry, model=args.model, prompt=args.prompt, method=args.method,
                         temperature=args.temperature, recovery=args.recovery, repeat=args.repeat,
-                        json_mode=args.json_mode, max_tokens=args.max_tokens, case_ids=args.cases,
+                        json_mode=None if args.json_mode is None else args.json_mode == "on",
+                        max_tokens=args.max_tokens, case_ids=args.cases,
                         debug_path=os.path.join(debug_dir, f"{run_id}.jsonl"), use_cache=not args.no_cache)
     print(f"log: {telemetry.path}")
     print(markdown_table([(run_id, records)]))

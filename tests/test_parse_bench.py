@@ -40,8 +40,8 @@ def test_bench_labels_use_schema_names(bench):
 
 
 def test_bench_ids_exist_in_customer_data(bench):
-    known = {a["id"] for c in bench["customers"].values() for a in c["appliances"]}
-    known |= {v["id"] for c in bench["customers"].values() for v in c["visits"]}
+    known = {a["appliance_id"] for c in bench["customers"].values() for a in c["appliances"]}
+    known |= {v["visit_id"] for c in bench["customers"].values() for v in c["visits"]}
     for c in bench["cases"]:
         for slot in ("appliance_id", "visit_id"):
             vals = c["expect"]["slots"].get(slot)
@@ -51,7 +51,7 @@ def test_bench_ids_exist_in_customer_data(bench):
 
 def test_context_shows_only_own_customer(bench):
     ctx = render_context(bench, "C-1001")
-    assert "A-2001 washer (Bosch)" in ctx and "V-3002 oven 2026-12-10 afternoon" in ctx
+    assert "A-2001 washer (Kelvora)" in ctx and "V-3002 oven 2026-12-10 afternoon (booked)" in ctx
     assert "A-2003" not in ctx and "V-3004" not in ctx and "C-1002" not in ctx
 
 
@@ -160,13 +160,22 @@ def test_few_shot_adds_examples_to_system(bench):
 
     class Spy:
         def chat(self, messages, **kw):
-            seen.append(messages[0]["content"])
+            seen.append((messages, kw))
             return llm.chat(messages)
 
     run_bench(bench, Spy(), ListLog(), model="s", method="few", case_ids=["FQ-01"])
     run_bench(bench, Spy(), ListLog(), model="s", method="zero", case_ids=["FQ-01"])
-    assert "Examples (for a different" in seen[0] and "Examples" not in seen[1]
-    assert "Customer data (from the database)" in seen[1]
+    (few, few_kw), (zero, _) = seen
+    assert "Examples (for a different" in few[0]["content"] and "Examples" not in zero[0]["content"]
+    assert any("A-2001 washer (Kelvora)" in m["content"] for m in zero if m["role"] == "system")
+    assert few_kw["purpose"] == "parse" and few_kw["temperature"] == 0.0 and few_kw["json_mode"] is True
+
+
+def test_stub_prompt_cannot_be_benchmarked(bench, monkeypatch):
+    import servicemate.prompts as prompts
+    monkeypatch.setattr(prompts, "is_stub", lambda v: v == "v2")
+    with pytest.raises(ValueError, match="stub"):
+        run_bench(bench, OracleLLM(bench), ListLog(), model="o", prompt="v2", case_ids=["FQ-01"])
 
 
 def test_summary_from_log_files(bench, tmp_path):

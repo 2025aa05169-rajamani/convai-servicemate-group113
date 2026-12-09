@@ -30,6 +30,7 @@ def get_manager(model_key: str):
     from servicemate.agent.react import ReActAgent
     from servicemate.agent.verifier import Verifier
     from servicemate.conversation.manager import ConversationManager
+    from servicemate.conversation.validators import TurnValidator
     from servicemate.db.repo import Repo
     from servicemate.llm.client import LLMClient
     from servicemate.memory.budget import BudgetManager
@@ -60,6 +61,7 @@ def get_manager(model_key: str):
         llm=llm, repo=repo, registry=registry, agent=agent, memory=memory,
         budget=budget, verifier=Verifier(), telemetry=telemetry, prompts=prompts,
         baseline=PlanExecuteBaseline(llm, registry, telemetry, config.MAX_REACT_STEPS),
+        validator=TurnValidator(repo),                   # M2: format + business-rule checks, recovery ladder
     )
 
 
