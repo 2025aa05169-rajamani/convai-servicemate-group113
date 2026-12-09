@@ -115,3 +115,28 @@ def test_session_of_another_customer_is_not_accessible(registry, log, repo):
     mgr.handle_turn(C1, "S1", "hi")
     with pytest.raises(PermissionError):
         mgr.handle_turn("C-1002", "S1", "hi")
+
+
+# ------------------------------------------------------------------ yes / no is decided by rule
+@pytest.mark.parametrize("text,want", [
+    ("yes", "yes"), ("Yes, confirm it.", "yes"), ("Yes, cancel it.", "yes"), ("Yes, please book it.", "yes"),
+    ("Yes, please remember that.", "yes"), ("OK, thanks", "yes"),
+    ("No, don't save that.", "no"), ("Actually no, don't book it.", "no"), ("Don't book it.", "no"),
+    ("No thanks", "no"), ("No, leave it.", "no"),
+    # a changed detail or a new message is never a plain yes/no
+    ("Yes, but make it Tuesday", "other"), ("Yes, book it for Friday", "other"), ("Yes, don't book it", "other"),
+    ("Actually, evenings suit me better now.", "other"), ("No, I want Tuesday instead", "other"),
+    ("yesterday was fine", "other"), ("Not now", "other"),
+])
+def test_confirmation_words(text, want):
+    from servicemate.conversation.manager import classify_confirmation
+    assert classify_confirmation(text) == want
+
+
+def test_every_confirmation_in_the_test_plan_is_recognised():
+    """Colab: "Yes, confirm it." (MS-01) and "No, don't save that." (RC-02) were not recognised."""
+    from eval.cases import load_cases
+    from servicemate.conversation.manager import classify_confirmation
+    wrong = [(case.id, i, t.user) for case in load_cases().cases for i, t in enumerate(case.turns, 1)
+             if classify_confirmation(t.user) != {"confirm_yes": "yes", "confirm_no": "no"}.get(t.expect.intent, "other")]
+    assert wrong == []
