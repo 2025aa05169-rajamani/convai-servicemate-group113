@@ -65,7 +65,15 @@ class Run:
         c = self.config
         if self.kind != "eval":
             return self.run_id
-        return f"{c.get('model')} {c.get('variant')} {'v2' if c.get('improvements', True) else 'v1'}"
+        return f"{c.get('model')} {c.get('variant')} {self.prompt_version}"
+
+    @property
+    def prompt_version(self) -> str:
+        """The parse prompt the run used, from its validation events (older logs: v2 / v1 by improvements)."""
+        seen = [e["prompt_version"] for e in self.of("validation") if e.get("prompt_version")]
+        if seen:
+            return max(set(seen), key=seen.count).split("+")[0]
+        return "v2" if self.config.get("improvements", True) else "v1"
 
     @property
     def label(self) -> str:
@@ -244,7 +252,7 @@ def table_2a_prompt_versions(runs, only=None):
         return None
     return md(["run", "pass", "hard pass", "parse fully right", "intent acc", "slot F1", "valid JSON",
                "passes validation"], rows, ids,
-              ["v1/v2 = improvements off/on (system_v1 vs system_v2). Parse scores are over turns with gold labels."])
+              ["v1 = improvements off (system_v1); v2 / v3 = improvements on (system_v2, or system_v3 from 2026-12-10). Parse scores are over turns with gold labels."])
 
 
 def table_2c_recovery(runs, only=None):

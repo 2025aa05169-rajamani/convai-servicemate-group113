@@ -113,3 +113,12 @@ def test_customer_context_lists_booked_and_recent_past_only():
 
 def test_customer_context_empty():
     assert customer_context("C-1", [], []) == "Customer C-1. Appliances: none. Visits: none."
+
+
+def test_v3_fixes_the_memory_example_the_3b_model_copied():
+    """Colab RC chain: v2's only memory example was "morning", and qwen3b copied it into unrelated turns."""
+    from servicemate.prompts import PARSE_PROMPTS
+    text, used = parse_system_prompt("v3", DAY)
+    assert used == "v3" and "{{" not in text
+    assert '"value": "morning"' not in text and "LATEST message" in text and "contact_channel" in text
+    assert PARSE_PROMPTS["improved"] == ("v3", False)

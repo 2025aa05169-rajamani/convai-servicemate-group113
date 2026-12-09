@@ -22,7 +22,7 @@ _STUB = re.compile(r"^\s*TODO\b")
 # Which parse prompt the pipeline uses: improvements off -> baseline, on -> improved.
 # (version, few-shot). Step 6 sets "improved" from the 2(a)/2(b) results; until system_v2.md is
 # written, parse_system_prompt() falls back to v1 and reports the version it actually used.
-PARSE_PROMPTS = {"baseline": ("v1", False), "improved": ("v2", False)}
+PARSE_PROMPTS = {"baseline": ("v1", False), "improved": ("v3", False)}   # v3 = v2 + memory fixes (Colab eval)
 
 
 def _day(today: date | datetime | None) -> date:
@@ -71,7 +71,7 @@ def is_stub(version: str) -> bool:
 
 
 def load_system_prompt(version: str = "v1", today: date | datetime | None = None) -> str:
-    """Return the parse system prompt text for `version` ("v1", "v2") with the date filled in."""
+    """Return the parse system prompt text for `version` ("v1", "v2", "v3") with the date filled in."""
     return render(_read(f"system_{version}.md"), today, f"system_{version}.md")
 
 
