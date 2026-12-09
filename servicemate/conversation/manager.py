@@ -22,6 +22,7 @@ from servicemate.agent.common import parse_json_object, simple_build
 from servicemate.contracts import ToolResult
 from servicemate.conversation.schema import TurnParse
 from servicemate.conversation.state import ConversationState, PendingAction, Stage
+from servicemate.memory.long_term import keys_in_text
 from servicemate.memory.short_term import SlidingWindow
 from servicemate.tools.registry import TRANSIENT_CODES
 
@@ -61,6 +62,7 @@ _TAIL = (r"(?:[\s,.!]+(?:please|thanks|thank you|go ahead|book it|do it|confirm|
 YES_RE = re.compile(r"^\s*(?:yes|y|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|go ahead|proceed|do it|please do|"
                     r"sounds good)" + _TAIL, re.I)
 NO_RE = re.compile(r"^\s*(?:no|n|nope|nah|don'?t|do not|stop|never ?mind)" + _TAIL, re.I)
+FORGET_RE = re.compile(r"\b(forget|delete|erase|remove)\b", re.I)   # code decides "forget", not the model
 CLAIM_RE = re.compile(r"\b(i(?:'ve| have)|has been|have been|is now|successfully|done)\b[^.!?]*"
                       r"\b(booked|cancell?ed|rescheduled)\b", re.I)
 
@@ -175,13 +177,15 @@ class ConversationManager:
             if v:
                 state.slots[k] = v                                  # known details are never asked twice
         intent = parsed.intent
+        if intent == "memory_update" and FORGET_RE.search(user_text):
+            intent = "forget"                                       # model misread a forget request as a save
 
         if intent == "out_of_scope":
             return prefix + REFUSAL, "refuse"
         if intent in ("confirm_yes", "confirm_no"):
             return prefix + "There's nothing waiting for your confirmation right now.", "no_pending"
         if intent in ("memory_query", "memory_update", "forget"):
-            return prefix + self._memory_turn(state, parsed, now), "memory"
+            return prefix + self._memory_turn(state, parsed, now, intent, user_text), "memory"
         if intent in ("faq", "chitchat"):
             return prefix + self._direct_answer(state, user_text, history, memory), "direct"
         if intent in AGENT_INTENTS:
@@ -200,6 +204,8 @@ class ConversationManager:
         else:
             text = self.prompts.get("system_v1") or ""
         text = re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()   # strip authoring comments
+        if text.startswith("TODO"):                                 # v2 not written yet: never send a placeholder
+            text = re.sub(r"<!--.*?-->", "", self.prompts.get("system_v1") or "", flags=re.S).strip()
         return text or "You are ServiceMate, an assistant for an appliance repair service desk."
 
     def _parse(self, state, user_text, history, memory, now) -> TurnParse | None:
@@ -347,17 +353,19 @@ class ConversationManager:
         except NotImplementedError:                                 # fake memory in some unit tests
             return []
 
-    def _memory_turn(self, state, parsed, now) -> str:
+    def _memory_turn(self, state, parsed, now, intent, user_text) -> str:
         cid = state.customer_id
-        if parsed.intent == "memory_query":
+        if intent == "memory_query":
             return self.memory.describe(cid)                        # straight from the store, no LLM guess
         items = parsed.memory_candidates
-        if parsed.intent == "forget":
-            if not items:
+        if intent == "forget":
+            named = keys_in_text(user_text)                         # "how I like to be contacted" -> contact_channel
+            targets = [(k, "") for k in named] or [(c.key, c.value) for c in items]
+            if not targets:
                 return "Which saved detail would you like me to forget?"
             removed = []
-            for c in items:
-                for row in self.memory.forget(cid, c.key, c.value) or []:
+            for key, value in targets:
+                for row in self.memory.forget(cid, key, value) or []:
                     self._scrub(state, row["value"])
                     removed.append(row["key"].replace("_", " "))
             if not removed:
