@@ -38,6 +38,15 @@ def value_pattern(value: str):
     return re.compile(r"(?<!\w)" + re.escape(value) + r"(?!\w)", re.I)
 
 
+def keys_in_text(text: str) -> list[str]:
+    """Canonical memory keys the customer's own words point to, e.g. 'how I like to be contacted' -> contact_channel."""
+    found = words(text)
+    named = {"preferred_window": {"time", "timing", "window", *WINDOWS, *(w + "s" for w in WINDOWS)},
+             "contact_channel": {"contact", "contacted", "channel", "notify", "reach", *CHANNELS},
+             "preferred_language": {"language"}}
+    return [k for k, hints in named.items() if found & hints]
+
+
 def normalise(key: str, value: str) -> tuple[str, str]:
     """Map the model's free key/value to one canonical key, e.g. ('visit_time', 'Evenings') -> ('preferred_window', 'evening')."""
     found = words(value)

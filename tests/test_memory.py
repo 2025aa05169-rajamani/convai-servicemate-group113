@@ -152,3 +152,16 @@ def test_returning_customer_over_three_sessions():
     for gone in ("sms", "4471", "email"):
         assert gone not in answer.lower()
     assert "sms" not in everything_saved_for(repo).lower()
+
+
+def test_forget_request_misread_as_save_still_forgets_only_what_was_named():
+    """Seen with Qwen2.5-7B on Kaggle: 'forget how I like to be contacted' came back as memory_update
+    listing every saved preference. Code must forget the contact channel only and ask nothing."""
+    repo = S.fresh_repo()
+    mem = LongTermMemory(repo, now_fn=lambda: DAY1)
+    mem.upsert(C1, "contact_channel", "sms", consent=True)
+    mem.upsert(C1, "preferred_window", "evening", consent=True)
+    s = session(repo, DAY1, [parse("memory_update", memory=[("contact_channel", "sms"), ("preferred_window", "evening")])])
+    t = s.handle_turn(C1, "S1", "Please forget how I like to be contacted.")
+    assert "forgotten" in t["reply"] and t["state"]["stage"] == "IDLE"
+    assert stored(repo) == {"preferred_window": "evening"}
