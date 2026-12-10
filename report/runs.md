@@ -30,6 +30,12 @@ A bad run is not deleted or edited: it stays here, marked, with the reason.
 | 10 | `eval_llama3b_react_20261210_140934` | Llama-3.2-3B, `--isolation inprocess` | 36 | 0/36 | - | **invalid**: HTTP 401, the eval process had no Hugging Face token (the token was only visible to the notebook); no call reached the model |
 | 11 | `eval_llama3b_react_20261210_141255` | Llama-3.2-3B, `--isolation inprocess` | 36 | 23/36 | 5(a) third model | valid |
 
+## Earlier run cited in the report
+
+| run_id | Model, flags | Code | Result | Used for |
+|---|---|---|---|---|
+| `eval_qwen3b_react_20261210_073349` | Qwen2.5-3B, ReAct, defaults | `cab6d7a` (before PR #48) | 36/36, but MD-05 and RC-02 replies wrong in ways the checks missed | 7(b) failures 1 and 2 (before the fix) |
+
 ## Judge and human-agreement runs
 
 | run_id | What | Result | Used for |
