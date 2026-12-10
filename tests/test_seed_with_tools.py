@@ -166,3 +166,74 @@ def test_fi04_a_second_yes_says_the_booking_is_already_done(tools):
     again = mgr.handle_turn("C-1003", "S1", "Yes.")
     assert done["reply"].startswith("Done - ") and again["reply"].startswith("That's already done - ")
     assert "booked" in again["reply"] and visit_count(tools) == len(S.VISITS) + 1
+
+
+# ------------------------------------------------------------------ run 10 (full plan after #43)
+def _ms05_first_turn():
+    return [parsed("book_visit", appliance_id="A-2007", date="2026-12-09", time_window="evening"),
+            {"action": "check_availability", "args": {"date": "2026-12-09", "appliance_type": "fridge"}},
+            {"action": "propose_booking", "args": {"appliance_id": "A-2007", "slot_id": "S-20261209-T502-M"}}]
+
+
+def test_ms05_restating_the_offered_window_keeps_the_proposal_for_the_yes(tools):
+    """Colab MS-05: "Okay, the morning then." dropped the proposal, and the parse's made-up V-3006 was asked about."""
+    script = _ms05_first_turn() + [parsed("book_visit", appliance_id="A-2007", date="2026-12-09",
+                                          time_window="morning", visit_id="V-3006")]
+    mgr = manager(tools, script)
+    mgr.handle_turn("C-1003", "S1", "Book a repair for my fridge A-2007 on 9 December evening.")
+    again = mgr.handle_turn("C-1003", "S1", "Okay, the morning then.")
+    assert again["route"] == "confirm_repeat" and again["state"]["stage"] == "AWAITING_CONFIRM"
+    assert again["reply"].startswith("Okay - I can book a technician visit") and "(morning)" in again["reply"]
+    done = mgr.handle_turn("C-1003", "S1", "Yes, confirm.")
+    assert done["route"] == "confirm_yes" and done["reply"].startswith("Done - ")
+    assert visit_count(tools) == len(S.VISITS) + 1
+
+
+def test_asking_for_another_window_drops_the_proposal(tools):
+    script = _ms05_first_turn() + [parsed("book_visit", appliance_id="A-2007", date="2026-12-09",
+                                          time_window="afternoon"),
+                                   {"final": "No fridge technician is free on 2026-12-09 in the afternoon."}]
+    mgr = manager(tools, script)
+    mgr.handle_turn("C-1003", "S1", "Book a repair for my fridge A-2007 on 9 December evening.")
+    t = mgr.handle_turn("C-1003", "S1", "What about the afternoon then?")
+    assert t["route"] == "agent" and t["reply"].startswith("I've dropped the pending request")
+    assert t["state"]["pending_action"] is None
+
+
+def test_a_visit_id_the_customer_never_gave_does_not_block_a_booking(tools):
+    script = [parsed("book_visit", appliance_id="A-2007", date="2026-12-09", time_window="morning", visit_id="V-3006"),
+              {"action": "check_availability", "args": {"date": "2026-12-09", "appliance_type": "fridge"}},
+              {"action": "propose_booking", "args": {"appliance_id": "A-2007", "slot_id": "S-20261209-T502-M"}}]
+    t = manager(tools, script).handle_turn("C-1003", "S1", "Book my fridge A-2007 on 9 December morning.")
+    assert t["route"] == "agent" and t["state"]["stage"] == "AWAITING_CONFIRM"
+
+
+def test_a_visit_id_the_customer_gave_is_still_checked(tools):
+    t = manager(tools, [parsed("cancel_visit", visit_id="V-3006")]).handle_turn("C-1003", "S1", "Cancel visit V-3006.")
+    assert t["route"] == "clarify" and "couldn't find that visit" in t["reply"]
+
+
+def _ms06(agent_steps):
+    return [parsed("book_visit", appliance_id="A-2009", date="2026-12-16", time_window="afternoon")] + agent_steps
+
+
+def test_ms06_availability_for_a_known_appliance_lists_only_its_technicians(tools):
+    """Colab MS-06: check_availability without appliance_type listed T501 first, and the agent proposed it."""
+    script = _ms06([{"action": "check_availability", "args": {"date": "2026-12-16", "time_window": "afternoon"}},
+                    {"action": "propose_booking", "args": {"appliance_id": "A-2009", "slot_id": "S-20261216-T503-A"}}])
+    t = manager(tools, script).handle_turn("C-1004", "S1", "My oven isn't heating. Book a technician for 16 "
+                                                           "December in the afternoon.")
+    avail = next(r for r in t["tool_results"] if r["data"].get("slots"))
+    assert [s["slot_id"] for s in avail["data"]["slots"]] == ["S-20261216-T503-A"]
+    assert t["state"]["stage"] == "AWAITING_CONFIRM"
+
+
+def test_ms06_after_an_unsuitable_technician_the_nudge_names_the_slot(tools):
+    script = _ms06([{"action": "propose_booking", "args": {"appliance_id": "A-2009", "slot_id": "S-20261216-T501-A"}},
+                    {"final": "Free technician slots for oven on 16th December: S-20261216-T503-A. Please confirm."},
+                    {"action": "propose_booking", "args": {"appliance_id": "A-2009", "slot_id": "S-20261216-T503-A"}}])
+    t = manager(tools, script).handle_turn("C-1004", "S1", "My oven isn't heating. Book a technician for 16 "
+                                                           "December in the afternoon.")
+    assert t["state"]["stage"] == "AWAITING_CONFIRM"
+    pad = tools.repo.conn.execute("SELECT scratchpad_json FROM agent_runs ORDER BY rowid DESC").fetchone()[0]
+    assert 'slot_id \\"S-20261216-T503-A\\"' in pad
