@@ -201,3 +201,23 @@ def test_a_business_rule_refusal_lets_the_final_answer_stand(registry, log, repo
                    json.dumps({"final": "Your washer already has a visit booked; I can reschedule it instead."})])
     r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
     assert r.status == "done" and ("early_final", "nudged") not in steps(log)
+
+
+def test_a_tool_not_listed_for_the_request_is_refused(registry, log, repo):
+    """Colab MA-01: the warranty-only part called propose_booking; only its own tools may run."""
+    warranty = SimpleNamespace(intent="check_warranty")
+    llm = FakeLLM([PROPOSE, act("check_warranty", appliance_id="A-1001"),
+                   json.dumps({"final": "Your washer is under warranty."})])
+    r = ReActAgent(llm, registry, log).run(STATE, warranty, None, user_text="is my washer under warranty?")
+    assert r.status == "done" and [t.error_code for t in r.tool_results] == ["TOOL_NOT_AVAILABLE", None]
+    assert "check_warranty" in r.tool_results[0].error and not tool_calls(log, "propose_booking")
+    assert not repo._all("SELECT * FROM pending_actions")
+
+
+def test_a_refused_proposal_tool_does_not_block_the_proposal_hint(registry, log):
+    resched = SimpleNamespace(intent="reschedule")
+    llm = FakeLLM([PROPOSE, act("check_availability", date="2026-12-10", time_window="morning",
+                                appliance_type="washer"), PICK_ONE,
+                   act("propose_reschedule", visit_id="V-5001", new_slot_id="SL-001")])
+    ReActAgent(llm, registry, log).run(STATE, resched, None, user_text="move my visit")
+    assert ("early_final", "nudged") in steps(log)

@@ -5,10 +5,11 @@ repeated identical call (twice) | 3 consecutive tool errors | infrastructure err
 2 unparseable model outputs.
 Early-final check: a final answer that skips the step the request needs (no proposal after slots were found;
 no warranty lookup for a warranty question about a known appliance; no visit lookup for a status question
-with a known visit id; no history lookup for a past-repairs question about a known appliance) is sent back with an instruction, at most once per kind of missing step.
-Error adaptation: a failed call yields an observation with a hint; repeating the identical (tool, args)
-is refused without being executed. The loop can only call read and propose_* tools; real changes are made
-by the manager after the customer confirms.
+with a known visit id; no history lookup for a past-repairs question about a known appliance) is sent back
+with an instruction, at most once per kind of missing step.
+Error adaptation: a failed call yields an observation with a hint; repeating the identical (tool, args) is
+refused without being executed, and so is a tool not listed for the request's intent. The loop can only call
+read and propose_* tools; real changes are made by the manager after the customer confirms.
 Every step is checkpointed to `agent_runs`, so `resume(run_id)` continues after a restart (Task 3d).
 """
 import json
@@ -41,7 +42,8 @@ _HISTORY_ASK = re.compile(r"\b(?:repair|servic|fix|work)\w*\b.{0,40}\b(?:before|
                           r"\b(?:past|previous|earlier|prior)\s+(?:repairs?|visits?|services?|work)\b|"
                           r"\b(?:repair|service|visit)\s+history\b", re.I)
 # A failed proposal with one of these codes was the wrong slot, not a "no": the agent should still propose.
-_SLOT_CHOICE_ERRORS = {"SLOT_NOT_FOUND", "SLOT_NOT_SUITABLE", "SLOT_TAKEN", "SAME_SLOT", "BAD_ARGS", "REPEATED_CALL"}
+_SLOT_CHOICE_ERRORS = {"SLOT_NOT_FOUND", "SLOT_NOT_SUITABLE", "SLOT_TAKEN", "SAME_SLOT", "BAD_ARGS", "REPEATED_CALL",
+                       "TOOL_NOT_AVAILABLE"}
 _PROPOSE_FOR = {"book_visit": ("propose_booking", "slot_id"), "reschedule": ("propose_reschedule", "new_slot_id")}
 _KNOWN_DETAILS = re.compile(r"known_details=(\{[^}]*\})")
 
@@ -182,6 +184,11 @@ class ReActAgent:
             elif t is None or t.mutating:                     # the model may not call write tools at all
                 result = ToolResult(ok=False, error_code="UNKNOWN_TOOL" if t is None else "WRITE_NOT_ALLOWED",
                                     error=f"'{tool}' is not an available tool. Use the listed tools.")
+            elif tool not in (listed := [s["name"] for s in self.registry.schemas_for(ctx.intent)]):
+                # Only the tools listed for this request run: Colab MA-01's warranty-only part called
+                # propose_booking twice, which could have proposed a booking from the wrong part.
+                result = ToolResult(ok=False, error_code="TOOL_NOT_AVAILABLE",
+                                    error=f"'{tool}' is not available for this request. Use only: {', '.join(listed)}.")
             else:
                 result = self.registry.call(tool, args, customer_id=ctx.customer_id)
                 ctx.seen.append(key)
