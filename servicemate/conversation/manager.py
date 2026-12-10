@@ -69,7 +69,11 @@ USUAL_TIME_RE = re.compile(r"\b(?:usual|normal|regular|preferred)\s+(?:time|wind
 
 # Validator codes (M2) -> the slot whose value was rejected: that value is not kept in the state.
 _VIOLATION_SLOT = {"DATE_PAST": "date", "DATE_TOO_FAR": "date", "APPLIANCE_NOT_FOUND": "appliance_id",
-                   "VISIT_NOT_FOUND": "visit_id"}
+                   "VISIT_NOT_FOUND": "visit_id", "CANCEL_TOO_LATE": "visit_id", "VISIT_NOT_ACTIVE": "visit_id"}
+# The pending tool -> the parse intent that restates it ("Okay, the morning then" after a booking proposal).
+_PENDING_INTENT = {"book_visit": "book_visit", "reschedule_visit": "reschedule"}
+# Proposal details kept with the pending action, so a restated request can be matched against it.
+_PROPOSAL_KEYS = ("appliance_id", "visit_id", "date", "time_window", "confirm_text")
 
 
 def classify_confirmation(text: str) -> str:
@@ -167,33 +171,39 @@ class ConversationManager:
     def _route(self, state: ConversationState, user_text: str, now) -> tuple[str, str]:
         prefix = ""
         decision = classify_confirmation(user_text)
-        if state.stage == Stage.AWAITING_CONFIRM and state.pending_action:
+        pending_open = state.stage == Stage.AWAITING_CONFIRM and state.pending_action is not None
+        if pending_open:
             if decision == "yes":
                 return self._execute_pending(state, now, user_text), "confirm_yes"
             if decision == "no":
                 self._withdraw(state, clear_slots=True)
                 return "Okay - I haven't made any change. Is there anything else I can help with?", "confirm_no"
-            self._withdraw(state, clear_slots=False)     # customer moved on: drop the pending change
-            prefix = "I've dropped the pending request - nothing was changed. "
         elif decision in ("yes", "no"):
             return self._nothing_pending(state), "no_pending"
         memory = self._retrieve_memory(state.customer_id, user_text)
         history = self.short_term.build(state)
         parsed = self._parse(state, user_text, history, memory, now)
         outcome = self.last_outcome
+        if pending_open:
+            if parsed is not None and self._restates_pending(state, parsed, user_text):
+                return "Okay - " + state.pending_action.args["confirm_text"], "confirm_repeat"
+            self._withdraw(state, clear_slots=False)     # customer moved on: drop the pending change
+            prefix = "I've dropped the pending request - nothing was changed. "
         if parsed is None:
             msg = outcome.message if outcome and outcome.message else "Sorry, I didn't quite get that. " \
                                                                        "Could you rephrase it?"
             return prefix + msg, "parse_failed"
         assert outcome is not None                                  # a parse always comes with its outcome
         state.intent = parsed.intent
-        if outcome.action == "refuse":                              # business rule (e.g. cancel < 24h)
+        said = self._said_slots(state, parsed.slots.model_dump(), user_text)
+        rule_stands = not self._only_unsaid_violations(parsed.slots.model_dump(), said, outcome)
+        if outcome.action == "refuse" and rule_stands:              # business rule (e.g. cancel < 24h)
             return prefix + (outcome.message or ""), "refuse_rule"
-        rejected = {_VIOLATION_SLOT.get(error_code(e)) for e in outcome.errors}
-        for k, v in self._said_slots(state, parsed.slots.model_dump(), user_text).items():
+        rejected = {_VIOLATION_SLOT.get(error_code(e)) for e in outcome.errors} if rule_stands else set()
+        for k, v in said.items():
             if v and k not in rejected:
                 state.slots[k] = v                                  # known details are never asked twice
-        if outcome.reason == "rule":                                # e.g. past date, unknown visit id
+        if outcome.reason == "rule" and rule_stands:                # e.g. past date, unknown visit id
             for k in rejected - {None}:
                 state.slots.pop(k, None)
             state.move_to(Stage.COLLECTING)
@@ -301,6 +311,28 @@ class ConversationManager:
                                                         or state.slots.get("appliance_id"))
         return slots
 
+    def _restates_pending(self, state, parsed, user_text: str) -> bool:
+        """The customer answered a proposal by restating it ("Okay, the morning then" after "evening isn't
+        available ... morning?", Colab MS-05) instead of saying yes. Every detail they gave matches the
+        proposal, and they gave a date or a window: keep it and ask again, rather than drop it."""
+        p = state.pending_action
+        if p is None or _PENDING_INTENT.get(p.tool) != parsed.intent or not p.args.get("confirm_text"):
+            return False
+        said = self._said_slots(state, parsed.slots.model_dump(), user_text)
+        if not (said.get("date") or said.get("time_window")):
+            return False
+        return all(not said.get(k) or said[k] == p.args[k] for k in _PROPOSAL_KEYS[:-1] if p.args.get(k))
+
+    @staticmethod
+    def _only_unsaid_violations(raw: dict, said: dict, outcome) -> bool:
+        """Every business-rule violation is about a detail the customer never gave (the parse model added a
+        visit id to "Okay, the morning then", Colab MS-05), so it says nothing about the request. The tools
+        check the same rules again on the details actually used."""
+        if outcome.reason != "rule" or not outcome.errors:
+            return False
+        slots = [_VIOLATION_SLOT.get(error_code(e)) for e in outcome.errors]
+        return all(k and raw.get(k) and said.get(k) != raw[k] for k in slots)
+
     def _booked_visits(self, customer_id: str) -> list[dict]:
         try:
             return [v for v in self.repo.list_visits(customer_id) if v.get("status") == "booked"]
@@ -349,7 +381,8 @@ class ConversationManager:
         if result.status == "awaiting_confirmation":
             tr = next(r for r in reversed(result.tool_results) if r.needs_confirmation)
             pend = self.repo.get_pending(tr.pending_token, state.customer_id)
-            state.pending_action = PendingAction(tool=pend["tool"], args={}, token=tr.pending_token,
+            state.pending_action = PendingAction(tool=pend["tool"], token=tr.pending_token,
+                                                 args={k: tr.data[k] for k in _PROPOSAL_KEYS if tr.data.get(k)},
                                                  expires_at=pend["expires_at"])
             state.move_to(Stage.AWAITING_CONFIRM)
             return self._not_as_asked(state, tr.data) + tr.data["confirm_text"]   # grounded text from the tool

@@ -43,6 +43,7 @@ _HISTORY_ASK = re.compile(r"\b(?:repair|servic|fix|work)\w*\b.{0,40}\b(?:before|
 # A failed proposal with one of these codes was the wrong slot, not a "no": the agent should still propose.
 _SLOT_CHOICE_ERRORS = {"SLOT_NOT_FOUND", "SLOT_NOT_SUITABLE", "SLOT_TAKEN", "SAME_SLOT", "BAD_ARGS", "REPEATED_CALL"}
 _PROPOSE_FOR = {"book_visit": ("propose_booking", "slot_id"), "reschedule": ("propose_reschedule", "new_slot_id")}
+_KNOWN_DETAILS = re.compile(r"known_details=(\{[^}]*\})")
 HONEST_FAILURE = "I'm sorry - I couldn't complete that just now. Nothing was changed. Please try again shortly."
 
 
@@ -157,6 +158,7 @@ class ReActAgent:
             tool, args = str(action.get("action", "")), action.get("args") or {}
             if not isinstance(args, dict):
                 args = {}
+            args = self._fill_appliance_type(ctx, tool, args)
             key = canonical(tool, args)
             t = self.registry.tools.get(tool)
             if key in ctx.seen:                               # never re-issue an identical call
@@ -193,6 +195,21 @@ class ReActAgent:
         return self._stop(ctx, "step_limit", "max_steps")
 
     # ------------------------------------------------------------------ helpers
+    def _fill_appliance_type(self, ctx: RunContext, tool: str, args: dict) -> dict:
+        """check_availability without appliance_type lists every technician, and qwen3b then proposes one who
+        cannot service the appliance (Colab MS-06, twice). When the request names an appliance, add its type,
+        so only suitable slots come back. The filled-in args are what the model sees in its scratchpad."""
+        if tool != "check_availability" or args.get("appliance_type"):
+            return args
+        m = _KNOWN_DETAILS.search(ctx.state_summary)
+        try:
+            appliance_id = json.loads(m.group(1)).get("appliance_id") if m else None
+        except ValueError:
+            return args
+        get_appliance = getattr(getattr(self.registry, "repo", None), "get_appliance", None)
+        app = get_appliance(ctx.customer_id, appliance_id) if appliance_id and get_appliance else None
+        return {**args, "appliance_type": app["type"]} if app and app.get("type") else args
+
     @staticmethod
     def _early_final(ctx: RunContext) -> tuple[str, str] | None:
         """(kind, instruction) for a final answer that skips the step the request needs, else None.
@@ -211,6 +228,11 @@ class ReActAgent:
             if intent not in intents or any(n.startswith("propose_") and r.get("error_code") not in _SLOT_CHOICE_ERRORS
                                             for n, r in done):
                 continue
+            suitable = next(((r.get("data") or {}).get("suitable_slots") for n, r in reversed(done)
+                             if n.startswith("propose_") and r.get("error_code") == "SLOT_NOT_SUITABLE"), None)
+            if "propose" not in ctx.nudges and suitable:      # name the slot: MS-06 picked the wrong one again
+                return "propose", (f"nothing is booked or changed yet. Call {tool} with {slot_arg} \"{suitable[0]}\", "
+                                   "a free technician for this appliance; the customer is asked to confirm after that.")
             if "propose" not in ctx.nudges and any(n == "check_availability" and r.get("ok")
                                                    and r.get("data", {}).get("slots") for n, r in done):
                 return "propose", (f"nothing is booked or changed yet. Call {tool} with one {slot_arg} from the "
