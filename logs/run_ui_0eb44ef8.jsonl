@@ -1,0 +1,2 @@
+{"ts": 1796716630.544, "run_id": "ui_0eb44ef8", "event": "turn_error", "session_id": "S-57f8f34f", "turn": 1, "error": "OSError", "schema_errors": ["unknown event 'turn_error'"]}
+{"ts": 1796716630.558, "run_id": "ui_0eb44ef8", "event": "turn", "session_id": "S-57f8f34f", "turn": 1, "case_id": null, "route": "error", "intent": null, "stage": "IDLE", "latency_ms": 14782, "customer_pseudo": "6e5cb32fa7"}

@@ -1,0 +1,4 @@
+{"ts": 1796716545.956, "run_id": "ui_f99c9e69", "event": "turn_error", "session_id": "S-6d3cac87", "turn": 1, "error": "OSError", "schema_errors": ["unknown event 'turn_error'"]}
+{"ts": 1796716545.97, "run_id": "ui_f99c9e69", "event": "turn", "session_id": "S-6d3cac87", "turn": 1, "case_id": null, "route": "error", "intent": null, "stage": "IDLE", "latency_ms": 24813, "customer_pseudo": "6e5cb32fa7"}
+{"ts": 1796716589.551, "run_id": "ui_f99c9e69", "event": "turn_error", "session_id": "S-6d3cac87", "turn": 2, "error": "OSError", "schema_errors": ["unknown event 'turn_error'"]}
+{"ts": 1796716589.562, "run_id": "ui_f99c9e69", "event": "turn", "session_id": "S-6d3cac87", "turn": 2, "case_id": null, "route": "error", "intent": null, "stage": "IDLE", "latency_ms": 15, "customer_pseudo": "6e5cb32fa7"}

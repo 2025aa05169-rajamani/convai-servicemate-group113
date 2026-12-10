@@ -2,6 +2,61 @@
 <!-- Owner: M4 compiles; each member writes their task sections. Numbers come from logs via eval/report_tables.py -->
 
 ## Task 1 Design (M1)
+
+**Service.** ServiceMate is a support assistant for an appliance-repair company (washer, fridge, AC, oven...).
+It checks warranty and visit status, books, reschedules and cancels technician visits, and remembers
+preferences. It never changes data without an explicit "yes", never claims a success the system did not
+report, never touches another customer's records, and refuses anything outside appliance repair.
+
+**Principle: code owns the truth, the model owns the language.** Facts (warranty, slots, visit IDs, rules) come
+from tools and the database. The model only turns text into a structured request and turns tool results into
+words.
+
+**Architecture** (one entry point, `ConversationManager.handle_turn`):
+
+```
+user text -> load state (SQLite) -> build prompt within 3,000 tokens (BudgetManager)
+  -> parse call -> TurnParse -> validate / recover (Task 2) -> route
+       routes: refuse | clarify | memory command | direct reply (faq, chitchat) | multi-ask | ReAct agent
+  -> ReAct agent -> ToolRegistry -> Repo -> SQLite
+  -> Verifier (claims vs tool results) -> reply -> memory write (with consent) -> JSONL telemetry
+```
+
+**Pattern per request type** (a pattern is chosen by the route, not by the model's free choice):
+
+| Request | Pattern | Why |
+|---|---|---|
+| "What are your hours?" | direct answer, no agent | static, no tool needed |
+| "Is my fridge under warranty?" | single tool call | one lookup, no dependency |
+| "Book a visit for my washer on Friday" | ReAct | check_availability -> propose_booking -> confirm -> book |
+| "Cancel my visit and rebook next week" | multi-ask, ReAct per ask | dependent calls with rule checks |
+| missing appliance or date | clarifying question | no tool until the slots are complete |
+| "What's the weather?" | refusal | out of scope |
+| "Forget my preferred time" | memory command, plain code | deterministic, no model guess |
+
+**Tools** (`tools/definitions.py`, `tools/registry.py`):
+
+| Tool | Type | Checks |
+|---|---|---|
+| `get_customer_appliances`, `check_warranty`, `get_visit_status` | read | ownership; the customer ID comes from the session, never from the model |
+| `check_availability` | read | date not past, at most 30 days ahead, valid window |
+| `propose_booking`, `propose_cancel`, `propose_reschedule` | propose | creates a pending action and a one-time token; nothing is changed |
+| `book_visit`, `cancel_visit`, `reschedule_visit` | **write** | valid token, ownership, 24-hour cancellation rule, one active visit per appliance; reschedule is one atomic transaction |
+
+**Key design decisions** (and what we rejected):
+
+| Decision | Rejected | Reason |
+|---|---|---|
+| Two-phase writes: the agent may only *propose*; the manager writes after a regex-detected "yes" plus a pending token | letting the model decide that the customer confirmed | a model can invent the confirmation |
+| Idempotency key per write (`idempotency` table); a repeated write returns the stored result with `duplicate=true` | trusting the user not to double-send | "yes" twice must not book twice |
+| Own ReAct loop with JSON actions | LangChain agents | brief asks for our own loop; full control of stop rules and logging |
+| State in SQLite, outside the model | relying on chat history | no repeated questions, survives a restart |
+| Business rules in code, shared by validators and tools | rules in the prompt | the same rule cannot differ between the two |
+| Honest failure: on a tool failure the customer is told that nothing changed | letting the model improvise | no false success |
+
+*Limits:* the model is small (3B), so replies are plain and a few time-window and relative-date errors remain
+(Task 2). The "yes" detector is a regex, so only the phrasings it lists count as confirmation.
+
 ## Task 2 Prompting and structured output (M2)
 
 **Setup.** Each customer message is first parsed into one strict JSON object, `TurnParse`
@@ -105,7 +160,155 @@ the user-facing reply gets a little variety (0.3).
 - Numbers are from one deterministic run on 52 cases. The repair→retry→repair default is measured
   only through its parts (repair and retry); phase 2 of the GPU script measures it as a whole.
 ## Task 3 Tools and ReAct (M1)
+
+**(a) Tools.** See the table in Task 1. Every tool returns a structured `ToolResult`
+(`ok`, `data`, `error_code`, `message`). Arguments are validated (types, length cap) before the call, an unknown
+tool or bad arguments return `UNKNOWN_TOOL` / `BAD_ARGS` instead of raising, and every call is logged as
+`event=tool_call` with hashed arguments.
+
+**(b) ReAct loop** (`agent/react.py`, written from scratch). Each step the model returns one JSON object:
+`{"thought", "action", "args"}` or `{"final": ...}`. The loop validates the action, calls the tool, appends the
+observation (with a hint when it failed) and repeats. It stops on:
+
+| Stop rule | What happens |
+|---|---|
+| `final` answer | reply is sent to the verifier |
+| write needs the customer's "yes" | run pauses as `awaiting_confirmation` with a token |
+| step, time or token limit | honest failure message |
+| same (tool, args) twice | second call is refused without being executed |
+| 3 consecutive tool errors, or `TIMEOUT` / `DB_ERROR` | stop and say nothing was changed |
+| 2 unparseable model outputs | stop and say nothing was changed |
+
+Guards: the loop can call only read and `propose_*` tools (a write tool is refused with `TOOL_NOT_AVAILABLE`), and
+a tool that is not listed for the request's intent is refused. An *early-final check* sends back, at most once per
+kind, a final answer that skips a step the request needs (no proposal after slots were found, no warranty
+lookup for a warranty question, no visit lookup for a status question).
+
+**(c) ReAct vs plan-then-execute baseline** (`agent/baseline.py`). The baseline makes one LLM call for a full plan,
+runs it blindly, and makes one more call to write the reply. It has no observation-based re-planning. Both share
+the tools, the result type and the failure message, so only the control flow differs.
+
+Same 36 cases, Qwen2.5-3B, prompt v3 with verifier, NVIDIA A40 (bf16), temperature 0
+(runs `eval_qwen3b_react_20261210_191441` and `eval_qwen3b_baseline_20261210_191856`):
+
+| | ReAct | Plan-then-execute |
+|---|---|---|
+| Passed (hard) | **34/36 (8/9)** | 21/36 (6/9) |
+| missing_details / multi_ask / out_of_scope | 5/5 / 3/4 / 4/4 | 5/5 / 1/4 / 4/4 |
+| multi_step / business_rule | **5/6** / 5/5 | **0/6** / 4/5 |
+| failure / returning_customer | **4/4 / 8/8** | 1/4 / 6/8 |
+| LLM calls / tool calls per case | 2.6 / 1.3 | 2.0 / 0.9 |
+| Tokens per case (all calls) | 2,477 | 1,784 |
+| Share of tokens: parse / plan or ReAct steps | 56% / 44% | 76% / 15% (+8% summary) |
+| Replies the verifier found unsupported (all blocked) | 1 | 8 |
+
+*Reading it:* the baseline mostly fails to reach the confirmation step. In 11 of its 15 failures the case's
+`asks_confirmation` check fails, so the customer's "yes" finds nothing pending ("There's nothing waiting for your
+confirmation"): a blind plan does not make the `propose_*` call that creates the pending action, and it cannot
+read an observation and adjust (0/6 multi-step cases, 1/4 failure cases). In the other 4 (MA-03, MA-04, BR-01,
+RC-06) it skipped a lookup the question needed (warranty, repair history) or answered without it. ReAct pays
+about 39% more tokens per case (693) and 0.6 more LLM calls for 13 more passed cases. The verifier blocked all 8
+unsupported baseline replies, so none reached the customer (see Task 6).
+
+*ReAct's two failures:* **MA-02** ("cancel V-3002 and book the oven again for 15 December morning"): the parse
+returned only `cancel_visit` with the ID, the multi-ask route found nothing to do and answered with the honest
+failure message, so nothing was changed. **MS-06**: the booking was made correctly (visit added, confirmation
+asked), but the case expects a `get_customer_appliances` lookup first; the model went straight to
+`check_availability`. This is a check on the path, not on the outcome.
+
+*Spread between runs:* the T4 run of the same model and plan (Task 5) passed 36/36 and this A40 run 34/36. The
+runs differ in hardware, dtype (float16 vs bf16) and code version, so a gap of two cases is within what one run per
+configuration can show; the two A40 ReAct runs (cache off and on) gave identical results (34/36, same two failures).
+
+**(d) Failure handling and restart.** Failures are injected by `tools/failures.py` (`timeout`, `db_error`, `empty`,
+`flaky`, for a given tool or call number), for example
+`SERVICEMATE_INJECT="check_availability:timeout, book_visit:db_error@2"`. The test plan has 4 failure cases (FI-01..04):
+
+| Case | Injected / situation | Expected | ReAct | Baseline |
+|---|---|---|---|---|
+| FI-01 | `check_availability` times out | no change, honest message | pass: "Nothing was changed" | pass |
+| FI-02 | `book_visit` fails with `DB_ERROR` after the "yes" | say it is unsure, offer a safe retry, no duplicate | pass: "I can't be sure whether it went through. Reply 'yes' to try again (it will not create a duplicate)" | fail: no pending action, so no write was tried |
+| FI-03 | process restarted after turn 1 (`restart_after_turn`) | the "yes" in the new process still books | pass: V-3007 booked | fail: nothing pending |
+| FI-04 | the customer says "yes" twice | one booking, the second answered as already done | pass: "That's already done - V-3007 ... Nothing else is waiting" | fail |
+
+All four ReAct cases pass (FI-01..04: 4/4), against 1/4 for the baseline.
+
+Every ReAct step is checkpointed to `agent_runs`. `resume(run_id)` continues a run after a restart without
+repeating completed calls, and idempotency keys make a repeated write return the stored result. Evidence in the
+log: FI-03 restarts the process between the proposal and the "yes", and the booking still completes with a single
+visit added; the returning-customer chain RC-01..08 runs each session in a new process with its own date and
+ReAct passes **8/8** (the baseline 6/8: RC-03 and RC-06, both because no pending action was created).
+
+**Tests** (offline, `FakeLLM`): confirmation-token and idempotency tests, ownership, the 24-hour rule, atomic
+reschedule, token expiry, failure injection, ReAct resume, step limit, garbage output, write-tool refusal,
+early-final nudges, and the baseline not re-planning (`tests/test_tools.py`, `test_react.py`, `test_failures.py`).
+Whole suite: 554 passed, 1 failed (`test_logger.py::test_debug_log_keeps_scrubbed_text_only_when_enabled`: it
+asserts a `/` in a Windows path; it is a test-only issue, the logger itself is correct).
+
+**Limits.** The step limit and the early-final check are heuristics. A small model can still choose a poor slot,
+and the loop only recovers by proposing again.
+
 ## Task 4 State and memory (M3)
+
+**(a) Conversation state** (`conversation/state.py`). The state is a Pydantic object saved to SQLite after every
+turn: customer, session, stage, intent, slots, the pending action (tool, args, token, expiry), the last tool
+results, the rolling summary and the turn number. Stages and allowed moves:
+`IDLE -> COLLECTING -> AWAITING_CONFIRM -> EXECUTING -> IDLE`. An illegal move is rejected in code.
+Because the state is stored outside the model, the bot does not ask again for a detail it already has,
+and a restart continues where the customer stopped. A session ID of another customer cannot be loaded.
+
+**(b) Short-term memory** (`memory/short_term.py`): a sliding window of the last *k* turns against a rolling
+LLM summary of older turns.
+
+| Strategy (40-turn conversation, two facts set early: "grinding noise", "oven A-2004") | History tokens | Extra LLM calls | Facts lost |
+|---|---|---|---|
+| Window k=4 / 6 / 8 | 65 / 91 / 121 | 0 | both facts (all three windows) |
+| Rolling summary (Qwen2.5-3B) | 138 | 1 (47-64 output tokens) | "grinding noise" only |
+
+*Runs:* `m3_da1b1159`, `m3_2acc9909` (Qwen2.5-3B on the A40, identical); an offline run without the model
+(`m3_99a4ef73`, summary written by the test double) gave 61 / 91 / 119 and 149. A window is cheap but forgets
+anything older than *k* turns, however important; the summary keeps the appliance and loses one symptom, at the cost
+of an extra model call per refresh. **Choice:** the sliding window with k=6 (the manager's default): it costs no
+extra call and keeps the last turns verbatim; the details that must survive (appliance, date, pending action) are
+slots in the conversation state, not history. The rolling summary is available (`RollingSummary`) but we have not measured it
+end to end, so it is not the default. Limit: one synthetic conversation; the fact check is a string match.
+
+**(c) Long-term memory** (`memory/long_term.py`). The `memories` table holds `(customer, key, value, category,
+importance, time)`. Categories are preferences (time window, contact channel, language, access notes) and service
+events (written by the system after a confirmed booking, cancellation or reschedule). A new value for the same
+key overwrites the old one. Retrieval score `0.5 × relevance + 0.3 × recency + 0.2 × importance`, top-*k* under a
+300-token cap, with two relevance variants:
+
+| Retriever (8 labelled queries) | recall@1 | recall@3 | ms / query |
+|---|---|---|---|
+| keyword overlap | 0.50 | 0.62 | 0.1 |
+| embedding cosine (`all-MiniLM-L6-v2`) | **0.75** | **1.00** | 5.9 |
+
+Embedding retrieval puts the right memory in the top 3 for every query, where keyword overlap misses 3 of 8. The 8
+queries are paraphrases of the stored memory ("how will you let me know" for `contact_channel = sms`, "anything the
+technician should know about animals" for the pet note), which share no words with it. Embeddings are about 60 times
+slower per query, but at 6 ms that is small next to a model call. **Choice:** the system default stays keyword
+(no extra model to load); embedding is a switch (`--memory embedding`) and is the better one when customers
+paraphrase. Runs `m3_2acc9909`, `m3_da1b1159`; with 8 queries the 0.25 gap in recall@1 is two queries.
+
+*Returning customer across sessions.* Each session of RC-01..08 runs in a **new process** with its own date; only
+the database survives. ReAct passed **8/8** (`eval_qwen3b_react_20261210_191441`), the baseline 6/8. Example: RC-03
+books a morning visit for A-2001 on the stored preference in a later session ("Done - your technician visit V-3007
+for A-2001 is booked on 2026-12-14 (morning)").
+
+**(d) Privacy** (full table in `memory/privacy.md`). The rules, and where code enforces them:
+
+| Rule | Enforcement |
+|---|---|
+| Ask before saving a personal preference | memory write is only a pending `memory_save`; `upsert` refuses without consent; a refusal is scrubbed from state and history |
+| "What do you remember about me?" | answered from the database, no model call |
+| Separate data per customer | every query filters by `customer_id` (tested) |
+| Forget means forget everywhere | deletes the row and embedding, replaces the value in saved states and summaries by `[forgotten]`, and keeps only a hashed tombstone |
+| No personal data in logs | pseudonymised IDs, scrubbed text, prompts and replies stored only as hashes |
+| Minimal data and synthetic data | only service preferences and events; seed data is invented |
+
+*Known limit:* the local response cache and the optional debug log can hold model text. Both are local and
+git-ignored and must be deleted after a forget request in a real deployment.
 ## Task 5 Model, cost, reliability (M4)
 
 **Setup.** Google Colab, one NVIDIA T4 (15 GB), float16, batch size 1, temperature 0 for parse, agent and judge
@@ -142,6 +345,48 @@ used. A T4 kept on all month costs $86 whatever the traffic, so it pays off only
 day.
 
 ## Task 6 Token-cap challenge + own improvement (M3, M4)
+
+### Token cap: whole prompt + 400 reply tokens <= 3,000 (M3)
+
+**Enforced in code, not in the prompt** (`memory/budget.py`). `BudgetManager.build_prompt` counts every part with
+the active model's own tokenizer plus 5 tokens per chat message, and asserts `prompt + 400 <= 3,000` before any
+call. Every LLM call goes through it: parse, ReAct steps, the summary and the reply. The budget is split
+by priority (system 450, tool schemas 400, state 250, long-term memory 300, recent turns 700, observations 500;
+unused room is shared). The `BudgetReport` (parts, tokens, cuts) is shown in the UI sidebar and logged as
+`event=budget`.
+
+**Cut order** when the prompt is too long. The system prompt, the conversation state and the customer's message
+are never cut, except a message over 600 tokens, which is shortened and the customer is told:
+1. oldest history messages (summarised first when the summary strategy is on)
+2. older ReAct observations (the last two stay)
+3. lowest-scored memories
+4. tool descriptions (names and arguments stay)
+
+**Experiment: priority cuts vs dropping the oldest messages** (40-turn conversation with early facts that matter,
+counted with the Qwen2.5-3B tokenizer, run `m3_2acc9909` / `m3_da1b1159`; the first run `m3_99a4ef73` used the
+characters ÷ 4 estimate):
+
+| Strategy | Max prompt | Mean prompt | Turns with cuts |
+|---|---|---|---|
+| no cap | 3,739 | 2,198 | 0 / 40 |
+| **priority (ours)** | 2,561 | 1,964 | 15 / 40 |
+| truncate oldest | 2,600 | 1,934 | 15 / 40 |
+
+Without a cap the prompt grows by 79 tokens a turn and passes the 2,600-token limit at turn 26 (2,633). Both capped
+strategies stay within it and cut on the same 15 turns. They differ in *what* they cut: truncating from the front
+drops the oldest messages whole (appliance, date, pending confirmation), while priority cuts history, then older
+observations, then low-score memories and keeps the system prompt, state and the customer's message. In the
+estimator run, priority kept 100% of the essential facts and truncate-oldest 68%; **the lab run did not log the
+essentials-kept figure** (it is printed by `eval/m3_experiments.py` but not written to the log), so that column is
+from the offline run only. Edge cases tested in `tests/test_budget.py`: a 40-turn session, one 4,000-token
+customer message, and a system prompt plus schemas that alone are near the cap.
+
+**On the 36-case plan the cap never had to cut anything** (largest prompt 1,491 of 2,600 tokens; 0 calls over the
+cap and 0 budget cuts in every ReAct and baseline run), so the cap's effect shows in the long-conversation
+experiment above. We did not run a long end-to-end conversation through the model.
+
+*Limits:* the counts are exact for the local tokenizers, with a 2% margin for template differences; the
+no-`transformers` fallback (characters ÷ 4) is for unit tests only.
 
 ### Own improvement: pre-response verifier (M4)
 
