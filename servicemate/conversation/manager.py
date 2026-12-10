@@ -67,11 +67,23 @@ WINDOW_SAID_RE = re.compile(r"\b(?:morning|afternoon|evening|tonight|night)s?\b|
 NOTHING_PENDING = "There's nothing waiting for your confirmation right now."
 USUAL_TIME_RE = re.compile(r"\b(?:usual|normal|regular|preferred)\s+(?:time|window|slot)\b|\bsame time\b|"
                            r"\bas (?:usual|always)\b", re.I)
+# A day the customer named: any digit ("9 December", "the 14th", "2026-12-15"), a month, a weekday or a
+# relative day. The parse model also fills date from thin air (Colab MD-01: "book a technician for my
+# washer" came back with today's or tomorrow's date), so code checks it like time_window.
+DATE_SAID_RE = re.compile(
+    r"\d|\b(?:today|tonight|tomorrow|tmrw|day after|weekend|week|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+    r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b",
+    re.I)
 
 
 # Validator codes (M2) -> the slot whose value was rejected: that value is not kept in the state.
+# ACTIVE_VISIT_EXISTS is about the appliance: a refusal for an appliance the parse model guessed is
+# dropped like the others (Colab MD-02 with prompt v1: "the machine" became the fridge, which has a visit).
 _VIOLATION_SLOT = {"DATE_PAST": "date", "DATE_TOO_FAR": "date", "APPLIANCE_NOT_FOUND": "appliance_id",
-                   "VISIT_NOT_FOUND": "visit_id", "CANCEL_TOO_LATE": "visit_id", "VISIT_NOT_ACTIVE": "visit_id"}
+                   "VISIT_NOT_FOUND": "visit_id", "CANCEL_TOO_LATE": "visit_id", "VISIT_NOT_ACTIVE": "visit_id",
+                   "ACTIVE_VISIT_EXISTS": "appliance_id"}
 # Intents a multi-ask message is never split from (a refusal, a memory question, a forget request).
 _NOT_MULTI = {"out_of_scope", "memory_query", "forget", "confirm_yes", "confirm_no"}
 # What each part of a multi-ask message is, for the agent's note ("handle only the warranty question now").
@@ -252,6 +264,8 @@ class ConversationManager:
         intent = parsed.intent
         if intent == "memory_update" and FORGET_RE.search(user_text):
             intent = "forget"                                       # model misread a forget request as a save
+        elif intent == "forget" and not FORGET_RE.search(user_text):
+            intent = "memory_query"     # Colab RC-08 (Phi): "What do you remember about me?" came back as forget
 
         if intent == "out_of_scope":
             return prefix + REFUSAL, "refuse"
@@ -339,6 +353,7 @@ class ConversationManager:
     def _said_slots(self, state, slots: dict, user_text: str) -> dict:
         """Drop details the customer never gave (Colab MD-03 / MD-04), so they are asked, not guessed.
 
+        date: kept only if the message names a day (a digit, month, weekday, "today", "tomorrow" ...).
         time_window: kept only if the message names a window (or a usual time, which _usual_time resolves).
         visit_id: kept if the message names it; otherwise only the customer's single booked visit (for the
         appliance mentioned, when there is one) is used - "my washer visit" is clear, "my visit" with two
@@ -347,6 +362,8 @@ class ConversationManager:
         "Is it still under warranty?" came back as the washer of a customer with a washer and a fridge).
         A detail dropped here is not lost: one the customer gave earlier stays in the state."""
         slots = dict(slots)
+        if slots.get("date") and not DATE_SAID_RE.search(user_text):
+            slots["date"] = None
         if slots.get("time_window") and not (WINDOW_SAID_RE.search(user_text) or USUAL_TIME_RE.search(user_text)):
             slots["time_window"] = None
         if slots.get("appliance_id") and not self._appliance_said(state, str(slots["appliance_id"]), user_text):
