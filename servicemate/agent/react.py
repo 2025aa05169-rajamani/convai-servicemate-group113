@@ -4,8 +4,8 @@ Stopping rules: final answer | awaiting customer confirmation | max steps | time
 repeated identical call (twice) | 3 consecutive tool errors | infrastructure error (TIMEOUT/DB_ERROR) |
 2 unparseable model outputs.
 Early-final check: a final answer that skips the step the request needs (no proposal after slots were found;
-no visit lookup for a status question with a known visit id; no history lookup for a past-repairs question
-about a known appliance) is sent back with an instruction, at most once per kind of missing step.
+no warranty lookup for a warranty question about a known appliance; no visit lookup for a status question
+with a known visit id; no history lookup for a past-repairs question about a known appliance) is sent back with an instruction, at most once per kind of missing step.
 Error adaptation: a failed call yields an observation with a hint; repeating the identical (tool, args)
 is refused without being executed. The loop can only call read and propose_* tools; real changes are made
 by the manager after the customer confirms.
@@ -44,6 +44,17 @@ _HISTORY_ASK = re.compile(r"\b(?:repair|servic|fix|work)\w*\b.{0,40}\b(?:before|
 _SLOT_CHOICE_ERRORS = {"SLOT_NOT_FOUND", "SLOT_NOT_SUITABLE", "SLOT_TAKEN", "SAME_SLOT", "BAD_ARGS", "REPEATED_CALL"}
 _PROPOSE_FOR = {"book_visit": ("propose_booking", "slot_id"), "reschedule": ("propose_reschedule", "new_slot_id")}
 _KNOWN_DETAILS = re.compile(r"known_details=(\{[^}]*\})")
+
+
+def _known_detail(ctx, key: str):
+    """A detail the manager already knows (known_details in the state summary), or None."""
+    m = _KNOWN_DETAILS.search(ctx.state_summary)
+    try:
+        return json.loads(m.group(1)).get(key) if m else None
+    except ValueError:
+        return None
+
+
 HONEST_FAILURE = "I'm sorry - I couldn't complete that just now. Nothing was changed. Please try again shortly."
 
 
@@ -201,11 +212,7 @@ class ReActAgent:
         so only suitable slots come back. The filled-in args are what the model sees in its scratchpad."""
         if tool != "check_availability" or args.get("appliance_type"):
             return args
-        m = _KNOWN_DETAILS.search(ctx.state_summary)
-        try:
-            appliance_id = json.loads(m.group(1)).get("appliance_id") if m else None
-        except ValueError:
-            return args
+        appliance_id = _known_detail(ctx, "appliance_id")
         get_appliance = getattr(getattr(self.registry, "repo", None), "get_appliance", None)
         app = get_appliance(ctx.customer_id, appliance_id) if appliance_id and get_appliance else None
         return {**args, "appliance_type": app["type"]} if app and app.get("type") else args
@@ -237,6 +244,11 @@ class ReActAgent:
                                                    and r.get("data", {}).get("slots") for n, r in done):
                 return "propose", (f"nothing is booked or changed yet. Call {tool} with one {slot_arg} from the "
                                    "check_availability result; the customer is asked to confirm after that.")
+        app = _known_detail(ctx, "appliance_id")
+        if "check_warranty" in intents and "warranty" not in ctx.nudges and app \
+                and "check_warranty" not in ctx.tool_names:      # Colab MA-04 answered without looking it up
+            return "warranty", (f"you have not checked the warranty yet. Call check_warranty with appliance_id "
+                                f"{app} before answering.")
         if "visit_status" not in intents:
             return None
         ids = _VISIT_ID.findall(ctx.state_summary)
