@@ -16,6 +16,22 @@ from servicemate.tools.definitions import (DEFAULT_TOOLS, INTENT_TOOLS, Tool, To
 
 TRANSIENT_CODES = {"TIMEOUT", "DB_ERROR"}   # infrastructure failures: the agent must stop, not retry blindly
 MAX_STR_LEN = 200
+_ARG_NAME_JUNK = " \t\n:\"'`"
+
+
+def clean_arg_names(args: dict) -> tuple[dict, list[str]]:
+    """Fix the argument-name slips a small model makes: on the Colab runs qwen3b sent "visit_id: " (key
+    with the colon and a space) in every RC-06 turn, which was rejected as an unknown argument. Names are
+    trimmed of spaces, colons and quotes, inner spaces become "_", and case is lowered. Only the name is
+    changed, never a value, and nothing is renamed if two names would collide. Returns (args, renamed)."""
+    cleaned = {}
+    for k, v in args.items():
+        new = re.sub(r"\s+", "_", str(k).strip(_ARG_NAME_JUNK)).lower() if isinstance(k, str) else k
+        cleaned.setdefault(new, []).append((k, v))
+    if any(len(kv) > 1 for kv in cleaned.values()):
+        return dict(args), []
+    renamed = sorted(str(kv[0][0]) for new, kv in cleaned.items() if kv[0][0] != new)
+    return {new: kv[0][1] for new, kv in cleaned.items()}, renamed
 
 
 class ToolRegistry:
@@ -60,7 +76,9 @@ class ToolRegistry:
         """Never raises. Order: unknown tool -> args -> failure injection -> run -> log."""
         t0 = time.perf_counter()
         extra: dict = {}
-        args = dict(args or {})
+        args, renamed = clean_arg_names(dict(args or {}))
+        if renamed:
+            extra["renamed_args"] = len(renamed)        # how many names were fixed (Task 3 recovery stats)
         if "customer_id" in args:            # identity comes from the session, never from the model
             args.pop("customer_id")
             extra["dropped_customer_id"] = True

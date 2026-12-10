@@ -82,7 +82,7 @@ def test_fenced_json_recovered(registry, log, repo):
     t = mgr.handle_turn(C1, "S1", "what's the weather?")
     assert t["route"] == "refuse"
     rungs = [(e["rung"], e["success"]) for e in events(log, "recovery")]
-    assert rungs == [("retry", False), ("repair", True)]
+    assert rungs == [("repair", True)]                              # repaired for free, no retry call
 
 
 def test_unparseable_output_asks_a_clarifying_question(registry, log, repo):
@@ -104,13 +104,13 @@ def test_parse_call_uses_v1_prompt_customer_data_and_parse_settings(registry, lo
     assert events(log, "validation")[0]["prompt_version"] == "v1"
 
 
-def test_improvements_on_uses_v2_when_written(registry, log, repo, monkeypatch):
+def test_improvements_on_uses_the_improved_prompt(registry, log, repo, monkeypatch):
     import servicemate.prompts as prompts
     monkeypatch.setattr(prompts, "is_stub", lambda v: False)
     monkeypatch.setattr(prompts, "load_system_prompt", lambda v, today=None: f"PROMPT {v}")
     mgr, llm = make(registry, log, repo, [parse("out_of_scope")], improvements=True)
     mgr.handle_turn(C1, "S1", "weather?")
-    assert llm.calls[0][0][0]["content"] == "PROMPT v2" and events(log, "validation")[0]["prompt_version"] == "v2"
+    assert llm.calls[0][0][0]["content"] == "PROMPT v3" and events(log, "validation")[0]["prompt_version"] == "v3"
 
 
 def test_faq_reply_uses_reply_prompt_and_settings(registry, log, repo):

@@ -30,7 +30,7 @@ if ROOT not in sys.path:
 from servicemate import config  # noqa: E402
 from servicemate.agent.common import simple_build  # noqa: E402
 from servicemate.contracts import LLMResult  # noqa: E402
-from servicemate.conversation.recovery import RecoveryLadder  # noqa: E402
+from servicemate.conversation.recovery import DEFAULT_ORDER, RecoveryLadder  # noqa: E402
 from servicemate.conversation.schema import REQUIRED_SLOTS, TurnParse  # noqa: E402
 from servicemate.conversation.validators import TurnValidator, validate_format  # noqa: E402
 from servicemate.fakes import FakeRuleRepo  # noqa: E402
@@ -38,7 +38,9 @@ from servicemate.llm.gen_settings import gen_kwargs  # noqa: E402
 from servicemate.prompts import customer_context, parse_system_prompt  # noqa: E402
 
 BENCH_PATH = os.path.join(ROOT, "eval", "parse_benchmark.yaml")
-RECOVERY_ORDERS = {"none": (), "repair": ("repair",), "retry": ("retry",), "full": ("retry", "repair")}
+# "full" = retry then repair (the order measured in the first GPU run); "repair_first" = the pipeline default.
+RECOVERY_ORDERS = {"none": (), "repair": ("repair",), "retry": ("retry",), "full": ("retry", "repair"),
+                   "repair_first": DEFAULT_ORDER}
 SCORED_SLOTS = ("appliance_id", "date", "time_window", "visit_id", "issue")   # issue: presence only
 
 

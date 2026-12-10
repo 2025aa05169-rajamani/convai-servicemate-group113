@@ -4,8 +4,8 @@ from datetime import date
 import pytest
 
 from servicemate.llm.gen_settings import GEN_SETTINGS, gen_kwargs
-from servicemate.prompts import (customer_context, is_stub, load_system_prompt, parse_system_prompt,
-                                 reply_system_prompt)
+from servicemate.prompts import (calendar, customer_context, is_stub, load_system_prompt, parse_system_prompt,
+                                 render, reply_system_prompt)
 
 DAY = date(2026, 12, 5)
 
@@ -72,6 +72,27 @@ def test_v1_is_not_a_stub():
     assert not is_stub("v1")
 
 
+def test_v2_is_written_and_used_with_its_calendar():
+    assert not is_stub("v2")
+    text, used = parse_system_prompt("v2", DAY)
+    assert used == "v2" and "{{" not in text
+    assert "Today is Saturday 2026-12-05." in text and "Sun 2026-12-06 (tomorrow)" in text
+    assert "Tue 2026-12-08" in text and "Sat 2026-12-19" in text              # "Tuesday", "in two weeks"
+    assert '"intent": "faq"' in text                                         # quoted template (v1 failure 1)
+
+
+def test_calendar_lists_the_next_days_with_weekdays():
+    days = calendar(date(2026, 12, 30), days=3).split(", ")
+    assert days == ["Thu 2026-12-31 (tomorrow)", "Fri 2027-01-01", "Sat 2027-01-02"]
+
+
+def test_calendar_placeholder_is_optional_and_known():
+    assert render("Today {{TODAY}}", DAY) == "Today 2026-12-05"
+    assert render("Days: {{CALENDAR}}", DAY).startswith("Days: Sun 2026-12-06 (tomorrow), Mon 2026-12-07")
+    with pytest.raises(ValueError):
+        render("{{TOMORROW}}", DAY)
+
+
 def test_reply_prompt_is_plain_text_with_date():
     text = reply_system_prompt(DAY)
     assert "Never output JSON" in text and "2026-12-05" in text and "{{" not in text
@@ -92,3 +113,12 @@ def test_customer_context_lists_booked_and_recent_past_only():
 
 def test_customer_context_empty():
     assert customer_context("C-1", [], []) == "Customer C-1. Appliances: none. Visits: none."
+
+
+def test_v3_fixes_the_memory_example_the_3b_model_copied():
+    """Colab RC chain: v2's only memory example was "morning", and qwen3b copied it into unrelated turns."""
+    from servicemate.prompts import PARSE_PROMPTS
+    text, used = parse_system_prompt("v3", DAY)
+    assert used == "v3" and "{{" not in text
+    assert '"value": "morning"' not in text and "LATEST message" in text and "contact_channel" in text
+    assert PARSE_PROMPTS["improved"] == ("v3", False)

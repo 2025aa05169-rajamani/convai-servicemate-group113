@@ -175,13 +175,17 @@ def stored_text(conn: sqlite3.Connection) -> str:
 
 
 # ==================================================================================== running turns
+# Fields kept for each item of a tool's list. "issue" is what get_visit_history says was repaired
+# (RC-06: "bearing replaced"); without it the judge sees a correct reply as unsupported.
+_LIST_FACTS = ("slot_id", "date", "time_window", "appliance_id", "type", "visit_id", "status", "issue")
+
+
 def tool_facts(data: dict, max_items: int = 5) -> dict:
     """A compact copy of a tool's output for results.json (the judge reads it for groundedness)."""
     out = {}
     for k, v in (data or {}).items():
         if isinstance(v, list):
-            out[k] = [{kk: vv for kk, vv in x.items() if kk in ("slot_id", "date", "time_window", "appliance_id",
-                                                                  "type", "visit_id", "status")}
+            out[k] = [{kk: vv for kk, vv in x.items() if kk in _LIST_FACTS}
                       if isinstance(x, dict) else x for x in v[:max_items]]
             if len(v) > max_items:
                 out[k + "_total"] = len(v)
@@ -223,6 +227,9 @@ def run_segment(plan: TestPlan, spec: dict, opts: Options, llm=None, telemetry=N
         parsed_box["parsed"] = out.model_dump(mode="json") if out is not None else None
         return out
     mgr._parse = recording_parse
+
+    if hasattr(llm, "warmup"):       # load now: a cold start is not part of any turn's latency (Task 5a)
+        llm.warmup(embed=opts.memory == "embedding")
 
     cases, results = plan.by_id(), {}
     try:
@@ -453,6 +460,7 @@ def run(plan: TestPlan, cases: list[Case], opts: Options, run_id: str, log_dir: 
     work_dir = os.path.join(log_dir, "eval", run_id)
     os.makedirs(work_dir, exist_ok=True)
     telemetry.log("run_start", config={**asdict(opts), "fake_script": bool(opts.fake_script),
+                                       "quant": _quant(opts.model), "gpu": _gpu(opts),
                                        "cases": [c.id for c in cases], "plan_version": plan.version,
                                        "seed_version": plan.seed_version, "git": _git_rev()})
     parent_llm = llm
@@ -566,6 +574,22 @@ def format_summary(run_id, opts, summary, results, log_path, work_dir) -> str:
             lines.append(f"  {r['case_id']:<6} " + ", ".join(bad[:4]) + (" ..." if len(bad) > 4 else ""))
     lines += [f"log: {log_path}", f"transcripts: {os.path.join(work_dir, 'results.json')}"]
     return "\n".join(lines)
+
+
+def _quant(model: str) -> str | None:
+    """Weight format of a model key: '4bit' for quantised models, else the dtype it really loads in
+    (float16 on a T4, see llm/client.weight_dtype); None for 'fake'."""
+    from servicemate.llm.client import weight_dtype
+    cfg = config.MODELS.get(model) or {}
+    return cfg.get("quant") or weight_dtype(model)
+
+
+def _gpu(opts) -> str | None:
+    """GPU name for the run_start config (None for a scripted fake model, which uses no GPU)."""
+    if opts.fake_script or opts.model not in config.MODELS:
+        return None
+    from servicemate.llm.client import gpu_name
+    return gpu_name()
 
 
 def _git_rev() -> str | None:

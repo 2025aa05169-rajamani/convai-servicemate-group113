@@ -26,6 +26,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import statistics
 import sys
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ class Run:
     run_id: str
     config: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
+    repeat_tag: str = ""                 # set by load_runs when another run has the same setup
 
     def of(self, *names: str) -> list[dict]:
         return [e for e in self.events if e.get("event") in names]
@@ -59,11 +61,46 @@ class Run:
         return "eval" if "variant" in self.config else "other"
 
     @property
-    def label(self) -> str:
+    def setup(self) -> str:
         c = self.config
         if self.kind != "eval":
             return self.run_id
-        return f"{c.get('model')} {c.get('variant')} {'v2' if c.get('improvements', True) else 'v1'}"
+        return f"{c.get('model')} {c.get('variant')} {self.prompt_version}"
+
+    @property
+    def prompt_version(self) -> str:
+        """The parse prompt the run used, from its validation events (older logs: v2 / v1 by improvements)."""
+        seen = [e["prompt_version"] for e in self.of("validation") if e.get("prompt_version")]
+        if seen:
+            return max(set(seen), key=seen.count).split("+")[0]
+        return "v2" if self.config.get("improvements", True) else "v1"
+
+    @property
+    def label(self) -> str:
+        """The setup, plus the run's start time when repeats of the same setup are loaded together."""
+        return f"{self.setup} ({self.repeat_tag})" if self.repeat_tag else self.setup
+
+
+_RUN_TIME = re.compile(r"_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$")
+
+
+def _tag_repeats(runs: dict[str, "Run"]):
+    """Repeat runs of one setup (latency spread, reruns after a fix) would share a label: tag each with
+    its start time from the run_id ('12-09 19:31'), or the whole run_id if two started the same minute."""
+    by_setup: dict[str, list[Run]] = {}
+    for r in runs.values():
+        if r.kind == "eval":
+            by_setup.setdefault(r.setup, []).append(r)
+    for group in by_setup.values():
+        if len(group) < 2:
+            continue
+        tags = {}
+        for r in group:
+            m = _RUN_TIME.search(r.run_id)
+            tags[r.run_id] = f"{m[2]}-{m[3]} {m[4]}:{m[5]}" if m else r.run_id
+        unique = len(set(tags.values())) == len(tags)
+        for r in group:
+            r.repeat_tag = tags[r.run_id] if unique else r.run_id
 
 
 def load_runs(paths: list[str]) -> dict[str, Run]:
@@ -80,6 +117,7 @@ def load_runs(paths: list[str]) -> dict[str, Run]:
                 run.events.append(e)
                 if e.get("event") == "run_start":
                     run.config = e.get("config") or {}
+    _tag_repeats(runs)
     return runs
 
 
@@ -119,6 +157,19 @@ def p(values: list[float], q: float) -> float | None:
 
 
 # ==================================================================================== per-run metrics
+def react_steps(run: Run) -> list[int]:
+    """Steps per agent run. The agent logs react_stop only when it fails or hits a limit, so a normal
+    finish (final answer, or a proposal awaiting confirmation) is counted from its react_step events."""
+    steps: dict[str, int] = {}
+    for e in run.of("react_step"):
+        if e.get("agent_run_id") and e.get("step") is not None:
+            steps[e["agent_run_id"]] = max(steps.get(e["agent_run_id"], 0), e["step"])
+    for e in run.of("react_stop"):
+        if e.get("agent_run_id") and e.get("steps") is not None:
+            steps[e["agent_run_id"]] = max(steps.get(e["agent_run_id"], 0), e["steps"])
+    return list(steps.values())
+
+
 def run_metrics(run: Run, runs: dict[str, Run] | None = None) -> dict:
     cases = run.of("case_result")
     hard = [c for c in cases if c.get("hard")]
@@ -147,7 +198,9 @@ def run_metrics(run: Run, runs: dict[str, Run] | None = None) -> dict:
         "budget_cuts": sum(len(b.get("cuts") or []) for b in run.of("budget")),
         "verified": len(verify), "unsupported": len(unsupported),
         "reached": sum(not v.get("enforced", True) for v in unsupported),
-        "react_steps": [s.get("steps") for s in run.of("react_stop") if s.get("steps") is not None],
+        "react_steps": react_steps(run),
+        "load_s": (round(statistics.mean(e["latency_ms"] for e in loads) / 1000, 1)
+                   if (loads := [e for e in run.of("model_load") if e.get("weights", True)]) else None),
         "step_limit": sum(s.get("status") == "step_limit" for s in run.of("react_stop")),
         **measure(llm, turns),
     }
@@ -199,7 +252,7 @@ def table_2a_prompt_versions(runs, only=None):
         return None
     return md(["run", "pass", "hard pass", "parse fully right", "intent acc", "slot F1", "valid JSON",
                "passes validation"], rows, ids,
-              ["v1/v2 = improvements off/on (system_v1 vs system_v2). Parse scores are over turns with gold labels."])
+              ["v1 = improvements off (system_v1); v2 / v3 = improvements on (system_v2, or system_v3 from 2026-12-10). Parse scores are over turns with gold labels."])
 
 
 def table_2c_recovery(runs, only=None):
@@ -286,20 +339,32 @@ def table_4e_budget(runs, only=None):
         if rows else None
 
 
+def gpu_warning(runs: list[Run]) -> list[str]:
+    """A note when the runs of one table ran on different GPUs (Colab gives a T4 when no L4 is free)."""
+    gpus = sorted({r.config["gpu"] for r in runs if r.config.get("gpu")})
+    if len(gpus) < 2:
+        return []
+    return [f"**Different GPUs ({', '.join(gpus)}):** latency, tokens/s and GPU-s are not comparable "
+            "across them; compare runs on the same GPU only."]
+
+
 def table_5a_models(runs, only=None):
     """5(a): model comparison - quality, speed and cost per run."""
     rows, ids = [], []
     for run in eval_runs(runs, only):
         m = run_metrics(run, runs)
         rows.append([run.label, pct(m["passed"], m["cases"]), m["judge"], m["lat_p50"], m["lat_p95"],
-                     m["tokens_per_s"], round(m["gpu_s_per_turn"], 2), m["peak_mem_mb"],
-                     "on" if run.config.get("cache", True) else "off"])
+                     m["tokens_per_s"], round(m["gpu_s_per_turn"], 2), m["peak_mem_mb"], m["load_s"],
+                     "on" if run.config.get("cache", True) else "off", run.config.get("gpu")])
         ids.append(run.run_id)
     if not rows:
         return None
     return md(["run", "pass", "judge (1-5)", "turn p50 ms", "turn p95 ms", "tokens/s", "GPU-s / turn",
-               "peak GPU MB", "cache"], rows, ids,
-              ["Judge = mean overall score from a different model (eval/judge.py); '-' = not judged yet."])
+               "peak GPU MB", "model load s", "cache", "GPU"], rows, ids,
+              ["Judge = mean overall score from a different model (eval/judge.py); '-' = not judged yet.",
+               "Model load = mean time to load the weights in a new process (each returning-customer session "
+               "runs in one); it is not counted in turn latency. '-' = an older log that did not record it.",
+               *gpu_warning(eval_runs(runs, only))])
 
 
 def table_5b_optimisation(runs, baseline: str | None, optimised: list[str] | None):
@@ -316,13 +381,15 @@ def table_5b_optimisation(runs, baseline: str | None, optimised: list[str] | Non
             continue
         m = run_metrics(runs[rid], runs)
         c = runs[rid].config
-        rows.append([runs[rid].label, f"model={c.get('model')}, cache={'on' if c.get('cache', True) else 'off'}",
+        rows.append([runs[rid].label, f"model={c.get('model')}, quant={c.get('quant') or '-'}, "
+                     f"cache={'on' if c.get('cache', True) else 'off'}" + (f", gpu={c['gpu']}" if c.get("gpu") else ""),
                      pct(m["passed"], m["cases"]), m["judge"], m["lat_p50"], change(m["lat_p50"], base["lat_p50"]),
                      round(m["gpu_s_per_turn"], 2), change(m["gpu_s_per_turn"], base["gpu_s_per_turn"]),
                      m["peak_mem_mb"]])
         ids.append(rid)
     return md(["run", "setting", "pass", "judge", "turn p50 ms", "vs baseline", "GPU-s / turn", "vs baseline",
-               "peak GPU MB"], rows, ids, [f"Baseline: `{baseline}`."])
+               "peak GPU MB"], rows, ids,
+              [f"Baseline: `{baseline}`.", *gpu_warning([runs[r] for r in ids])])
 
 
 def table_5c_cost(runs, only=None, assumptions: Assumptions | None = None):

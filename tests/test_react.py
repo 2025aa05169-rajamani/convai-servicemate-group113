@@ -113,3 +113,91 @@ def test_baseline_cannot_replan_after_an_error(registry, log):
         STATE, PARSED, None, user_text="book")
     assert [t.error_code for t in r.tool_results] == ["NO_SLOTS", "BAD_REFERENCE"]   # blind: no new plan
     assert r.status == "done" and not r.pending_token
+
+
+# ------------------------------------------------------------------ early-final check (Colab RC-03 / RC-06)
+PICK_ONE = json.dumps({"final": "There are two times on 10 December. Please confirm one of these slots:"})
+STATUS = SimpleNamespace(intent="visit_status")
+
+
+def steps(log):
+    return [(e["action"], e["outcome"]) for e in log.events if e["event"] == "react_step"]
+
+
+def test_final_after_slots_without_a_proposal_is_sent_back_once(registry, log):
+    r = ReActAgent(FakeLLM([AVAIL, PICK_ONE, PROPOSE]), registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "awaiting_confirmation" and r.pending_token
+    assert steps(log)[1] == ("early_final", "nudged")
+
+
+def test_the_second_early_final_stands(registry, log):
+    r = ReActAgent(FakeLLM([AVAIL, PICK_ONE, PICK_ONE]), registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "done" and "Please confirm" in r.final_text and r.steps == 3
+
+
+def test_final_after_no_slots_is_not_sent_back(registry, log):
+    none = act("check_availability", date="2026-12-20")
+    llm = FakeLLM([none, json.dumps({"final": "There is nothing free on 20 Dec. Another day?"})])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "done" and r.steps == 2 and ("early_final", "nudged") not in steps(log)
+
+
+def test_status_answer_without_a_lookup_is_sent_back_when_the_visit_id_is_known(registry, log):
+    llm = FakeLLM([json.dumps({"final": "Your visit is on Monday."}), act("get_visit_status", visit_id="V-5001"),
+                   json.dumps({"final": "Visit V-5001 is booked."})])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is my visit?",
+                                          state_summary='known_details={"visit_id": "V-5001"}')
+    assert r.status == "done" and r.final_text == "Visit V-5001 is booked."
+    assert len(tool_calls(log, "get_visit_status")) == 1
+
+
+def test_status_answer_without_a_known_visit_id_stands(registry, log):
+    llm = FakeLLM([json.dumps({"final": "Which visit do you mean? Please give the visit ID."})])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is my visit?")
+    assert r.status == "done" and r.steps == 1
+
+
+def test_history_question_without_a_history_lookup_is_sent_back(registry, log):
+    """Colab run 8, RC-06: after get_visit_status the agent said 'never repaired' without any history lookup."""
+    llm = FakeLLM([act("get_visit_status", visit_id="V-5001"),
+                   json.dumps({"final": "Visit V-5001 is booked. It hasn't been repaired before."}),
+                   act("get_visit_history", appliance_id="A-1002"),
+                   json.dumps({"final": "Visit V-5001 is booked. No earlier repairs on record."})])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None,
+                                          user_text="When is my visit, and has it been repaired before?",
+                                          state_summary='known_details={"visit_id": "V-5001", "appliance_id": "A-1002"}')
+    assert r.status == "done" and "No earlier repairs" in r.final_text
+    assert len(tool_calls(log, "get_visit_history")) == 1 and r.steps == 4
+
+
+def test_each_kind_of_early_final_is_sent_back_once(registry, log):
+    early = json.dumps({"final": "Your visit is on Monday and it was never repaired."})
+    llm = FakeLLM([early, early, early])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is it, and repaired before?",
+                                          state_summary='{"visit_id": "V-5001", "appliance_id": "A-1002"}')
+    assert r.status == "done" and r.steps == 3                     # status, then history, then it stands
+    assert [s for s in steps(log) if s[0] == "early_final"] == [("early_final", "nudged")] * 2
+
+
+def test_history_is_not_asked_for_without_a_history_question(registry, log):
+    llm = FakeLLM([act("get_visit_status", visit_id="V-5001"), json.dumps({"final": "Visit V-5001 is booked."})])
+    r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is my visit?",
+                                          state_summary='{"visit_id": "V-5001", "appliance_id": "A-1002"}')
+    assert r.status == "done" and r.steps == 2
+
+
+def test_a_failed_slot_choice_does_not_count_as_a_proposal(registry, log):
+    """Colab MS-06: two proposals failed on the technician, then the agent asked to 'confirm' without one."""
+    llm = FakeLLM([act("propose_booking", appliance_id="A-1001", slot_id="SL-006"), AVAIL, PICK_ONE, PROPOSE])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert [t.error_code for t in r.tool_results][:1] == ["SLOT_NOT_SUITABLE"]
+    assert r.status == "awaiting_confirmation" and ("early_final", "nudged") in steps(log)
+
+
+def test_a_business_rule_refusal_lets_the_final_answer_stand(registry, log, repo):
+    from tests.test_tools import book
+    book(registry, "C-1001", "A-1001", "SL-001")                        # A-1001 now has an active visit
+    llm = FakeLLM([AVAIL, act("propose_booking", appliance_id="A-1001", slot_id="SL-002"),
+                   json.dumps({"final": "Your washer already has a visit booked; I can reschedule it instead."})])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "done" and ("early_final", "nudged") not in steps(log)

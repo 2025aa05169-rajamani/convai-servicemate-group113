@@ -41,14 +41,15 @@ def test_book_flow_requires_explicit_yes(registry, log, repo):
     assert len(repo.list_visits(C1)) == 2 and t2["state"]["stage"] == "IDLE"
 
     t3 = mgr.handle_turn(C1, "S1", "yes")                      # repeated yes must not book again
-    assert "nothing waiting" in t3["reply"].lower() and len(repo.list_visits(C1)) == 2
+    assert t3["reply"].startswith("That's already done - your technician visit V-5003")   # FI-04
+    assert len(repo.list_visits(C1)) == 2
 
 
 def test_no_withdraws_pending_change(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
-    mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    mgr.handle_turn(C1, "S1", "book my washer 10 Dec morning")
     t = mgr.handle_turn(C1, "S1", "no")
     assert "haven't made any change" in t["reply"] and len(repo.list_visits(C1)) == 1
     assert repo.get_slot("SL-001")["booked"] == 0
@@ -83,7 +84,7 @@ def test_tool_outage_never_claims_success(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "check_availability", "args": {"date": "2026-12-10"}})]
     mgr, _ = make(registry, log, repo, script)
-    t = mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    t = mgr.handle_turn(C1, "S1", "book my washer 10 Dec morning")
     assert "Nothing was changed" in t["reply"] and len(repo.list_visits(C1)) == 1
 
 
@@ -104,7 +105,7 @@ def test_pending_confirmation_survives_restart(registry, log, repo):
     script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10", time_window="morning"),
               json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
     mgr, _ = make(registry, log, repo, script)
-    mgr.handle_turn(C1, "S1", "book my washer 10 Dec")
+    mgr.handle_turn(C1, "S1", "book my washer 10 Dec morning")
     mgr_restarted, _ = make(registry, log, repo, [])           # new manager object, same DB (state is in SQLite)
     t = mgr_restarted.handle_turn(C1, "S1", "yes")
     assert "booked" in t["reply"] and len(repo.list_visits(C1)) == 2
@@ -115,3 +116,54 @@ def test_session_of_another_customer_is_not_accessible(registry, log, repo):
     mgr.handle_turn(C1, "S1", "hi")
     with pytest.raises(PermissionError):
         mgr.handle_turn("C-1002", "S1", "hi")
+
+
+# ------------------------------------------------------------------ yes / no is decided by rule
+@pytest.mark.parametrize("text,want", [
+    ("yes", "yes"), ("Yes, confirm it.", "yes"), ("Yes, cancel it.", "yes"), ("Yes, please book it.", "yes"),
+    ("Yes, please remember that.", "yes"), ("OK, thanks", "yes"),
+    ("No, don't save that.", "no"), ("Actually no, don't book it.", "no"), ("Don't book it.", "no"),
+    ("No thanks", "no"), ("No, leave it.", "no"),
+    # a changed detail or a new message is never a plain yes/no
+    ("Yes, but make it Tuesday", "other"), ("Yes, book it for Friday", "other"), ("Yes, don't book it", "other"),
+    ("Actually, evenings suit me better now.", "other"), ("No, I want Tuesday instead", "other"),
+    ("yesterday was fine", "other"), ("Not now", "other"),
+])
+def test_confirmation_words(text, want):
+    from servicemate.conversation.manager import classify_confirmation
+    assert classify_confirmation(text) == want
+
+
+def test_every_confirmation_in_the_test_plan_is_recognised():
+    """Colab: "Yes, confirm it." (MS-01) and "No, don't save that." (RC-02) were not recognised."""
+    from eval.cases import load_cases
+    from servicemate.conversation.manager import classify_confirmation
+    wrong = [(case.id, i, t.user) for case in load_cases().cases for i, t in enumerate(case.turns, 1)
+             if classify_confirmation(t.user) != {"confirm_yes": "yes", "confirm_no": "no"}.get(t.expect.intent, "other")]
+    assert wrong == []
+
+
+def _save_window(repo, value, category="preference"):
+    repo.upsert_memory(C1, "preferred_window", value, category, 0.5, "S0", "2026-12-01T09:00:00")
+
+
+def test_usual_time_is_taken_from_the_saved_preference(registry, log, repo):
+    _save_window(repo, "morning")
+    script = [parse("book_visit", appliance_id="A-1001", date="2026-12-10"),
+              json.dumps({"action": "propose_booking", "args": {"appliance_id": "A-1001", "slot_id": "SL-001"}})]
+    mgr, _ = make(registry, log, repo, script)
+    t = mgr.handle_turn(C1, "S1", "Book my washer A-1001 for 10 December at my usual time")
+    assert t["route"] == "agent" and t["state"]["stage"] == "AWAITING_CONFIRM"
+    assert "morning" in t["reply"] and len(repo.list_visits(C1)) == 1   # still waits for the customer's yes
+
+
+@pytest.mark.parametrize("text, saved", [
+    ("Book my washer A-1001 for 10 December", "morning"),                # no reference to a usual time
+    ("Book my washer A-1001 for 10 December at my usual time", None),    # nothing saved
+])
+def test_time_window_is_asked_unless_the_customer_points_at_a_saved_one(registry, log, repo, text, saved):
+    if saved:
+        _save_window(repo, saved)
+    mgr, _ = make(registry, log, repo, [parse("book_visit", appliance_id="A-1001", date="2026-12-10")])
+    t = mgr.handle_turn(C1, "S1", text)
+    assert t["route"] == "clarify" and "time window" in t["reply"]

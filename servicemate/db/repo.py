@@ -107,6 +107,13 @@ class Repo:
             "WHERE v.customer_id = ? AND v.appliance_id = ? AND v.status = 'booked'",
             (customer_id, appliance_id))
 
+    def list_appliance_visits(self, customer_id: str, appliance_id: str) -> list[dict]:
+        """One appliance's visits, oldest first, with the issue (repair history for get_visit_history)."""
+        return self._all(
+            "SELECT v.visit_id, v.status, s.date, s.time_window, v.issue "
+            "FROM visits v JOIN slots s ON s.slot_id = v.slot_id WHERE v.customer_id = ? AND v.appliance_id = ? "
+            "ORDER BY s.date, v.visit_id", (customer_id, appliance_id))
+
     def list_visits(self, customer_id: str) -> list[dict]:
         return self._all(
             "SELECT v.visit_id, v.appliance_id, v.status, s.date, s.time_window "
@@ -253,7 +260,7 @@ class Repo:
         return {r["key"]: json.loads(r["vector"]) for r in rows}
 
     def scrub_sessions(self, customer_id: str, pattern) -> int:
-        """Replace a forgotten value in the saved conversation states of this customer."""
+        """Replace a forgotten value in this customer's saved conversation states and agent checkpoints."""
         changed = 0
         with self.tx() as c:
             sessions = [r[0] for r in c.execute("SELECT session_id FROM sessions WHERE customer_id = ?",
@@ -265,4 +272,17 @@ class Repo:
                         if new != row[1]:
                             c.execute(f"UPDATE {table} SET state_json = ? WHERE rowid = ?", (new, row[0]))
                             changed += 1
+            # Agent checkpoints (Task 3d) copy the retrieved memories into their scratchpad; the table has no
+            # customer column, so the owner is read from the checkpoint itself.
+            for rowid, payload in c.execute("SELECT rowid, scratchpad_json FROM agent_runs").fetchall():
+                if not payload or not pattern.search(payload):
+                    continue
+                try:
+                    owner = json.loads(payload).get("customer_id")
+                except (ValueError, AttributeError):
+                    continue
+                if owner == customer_id:
+                    c.execute("UPDATE agent_runs SET scratchpad_json = ? WHERE rowid = ?",
+                              (pattern.sub("[forgotten]", payload), rowid))
+                    changed += 1
         return changed

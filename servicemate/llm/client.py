@@ -3,6 +3,7 @@
 Owner: M4 (loader, cache, logging hooks). M2 consumes it for generation settings.
 Models are loaded once per process (module-level registry) and shared between clients.
 """
+import functools
 import hashlib
 import json
 import os
@@ -27,15 +28,51 @@ _LOAD_LOCK = threading.Lock()
 _GEN_LOCK = threading.Lock()        # one GPU generation at a time (Streamlit reruns are threaded)
 
 
+@functools.lru_cache(maxsize=1)
+def _cuda_capability() -> tuple[int, int]:
+    try:
+        import torch
+        return torch.cuda.get_device_capability(0)
+    except Exception:  # noqa: BLE001 - no torch / no GPU: assume a modern GPU, the CPU rule decides
+        return (8, 0)
+
+
+def weight_dtype(model_key: str) -> str | None:
+    """The dtype a model's weights are loaded in (also the 4-bit compute dtype).
+
+    bfloat16 needs an Ampere-or-newer GPU (L4, A100: compute capability 8+). Colab sometimes gives a
+    T4 (7.5) instead, where bfloat16 is only emulated - slow, and some kernels fail - so older GPUs load
+    float16. On CPU float16 is poorly supported, so CPU loads bfloat16."""
+    cfg = config.MODELS.get(model_key)
+    if not cfg:
+        return None
+    name = cfg.get("dtype", "bfloat16")
+    if config.DEVICE == "cpu" and name == "float16":
+        return "bfloat16"
+    if config.DEVICE == "cuda" and name == "bfloat16" and _cuda_capability()[0] < 8:
+        return "float16"
+    return name
+
+
+def gpu_name() -> str | None:
+    """The GPU the models run on ('cpu' without one). Logged with every run, because latency, tokens/s and
+    GPU-seconds (Task 5) are only comparable between runs on the same GPU type."""
+    if config.DEVICE != "cuda":
+        return "cpu"
+    try:
+        import torch
+        return torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _load(model_key: str):
     cfg = config.MODELS[model_key]
     with _LOAD_LOCK:
         if cfg["name"] not in _LOADED:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
-            dtype = getattr(torch, cfg.get("dtype", "bfloat16"))
-            if config.DEVICE == "cpu" and dtype == torch.float16:
-                dtype = torch.bfloat16                      # fp16 is poorly supported on CPU
+            dtype = getattr(torch, weight_dtype(model_key))
             tok = AutoTokenizer.from_pretrained(cfg["name"])
             kwargs = {}
             if cfg.get("quant") == "4bit":              # ~4x smaller weights; needs bitsandbytes + CUDA
@@ -130,8 +167,29 @@ class LLMClient:
         self.telemetry.log("llm_call", model=self.model_key, model_name=self.cfg["name"], purpose=purpose,
                            temperature=temperature, tokens_in=res.tokens_in, tokens_out=res.tokens_out,
                            latency_ms=res.latency_ms, cache_hit=res.cache_hit,
+                           quant=self.cfg.get("quant") or weight_dtype(self.model_key),   # 4bit | bfloat16 ...
                            original_latency_ms=original_latency_ms,
                            **({"case_id": case_id} if case_id else {}))   # else keep the harness context
+
+    def warmup(self, embed: bool = False) -> int | None:
+        """Load the model (and the embedder, for embedding memory) before any turn is timed.
+
+        Loading happens once per process, and every returning-customer session of the eval runs in a fresh
+        process; loaded lazily, the load time would land in the first turn's latency (Task 5a). Logs
+        event=model_load and returns its ms, or None when everything was already loaded."""
+        need_model = self.cfg["name"] not in _LOADED
+        need_embed = embed and self._embedder is None
+        if not (need_model or need_embed):
+            return None
+        t0 = time.perf_counter()
+        if need_model:
+            _load(self.model_key)
+        if need_embed:
+            self.embed(["warmup"])
+        ms = int((time.perf_counter() - t0) * 1000)
+        self.telemetry.log("model_load", model=self.model_key, latency_ms=ms, weights=need_model,
+                           embedder=need_embed)
+        return ms
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Local sentence-transformers embedding (Task 4c-B), normalised vectors."""

@@ -74,6 +74,20 @@ def _check_date(ctx: ToolContext, date: str) -> ToolResult | None:
     return None
 
 
+def _not_suitable(ctx: ToolContext, app_type: str, slot: dict) -> ToolResult:
+    """The technician cannot service this appliance. The agent usually called check_availability without
+    appliance_type (Colab MS-05/MS-06 burned their steps on this), so name the slots that would work."""
+    free = ctx.repo.list_slots(slot["date"], slot["time_window"], app_type)
+    where = f"{slot['date']} ({slot['time_window']})"
+    if free:
+        ids = ", ".join(x["slot_id"] for x in free)
+        msg = f"That technician does not service {app_type} appliances. Free {app_type} slots on {where}: {ids}."
+    else:
+        msg = (f"That technician does not service {app_type} appliances, and no {app_type} technician is free on "
+               f"{where}. Call check_availability with appliance_type \"{app_type}\" for other times.")
+    return _err("SLOT_NOT_SUITABLE", msg, suitable_slots=[x["slot_id"] for x in free])
+
+
 def _new_pending(ctx: ToolContext, write_tool: str, args: dict) -> str:
     token = secrets.token_hex(4)
     expires = (ctx.now + timedelta(minutes=PENDING_TTL_MINUTES)).isoformat()
@@ -143,6 +157,17 @@ def get_visit_status(ctx: ToolContext, args: dict) -> ToolResult:
     return ToolResult(ok=True, data={k: v[k] for k in ("visit_id", "appliance_id", "status", "date", "time_window")})
 
 
+def get_visit_history(ctx: ToolContext, args: dict) -> ToolResult:
+    """Every visit of one appliance (completed ones are its past repairs). An empty list is a real answer:
+    the appliance has no visits on record."""
+    app = ctx.repo.get_appliance(ctx.customer_id, args["appliance_id"])
+    if not app:
+        return _not_owner("Appliance")
+    visits = ctx.repo.list_appliance_visits(ctx.customer_id, app["appliance_id"])
+    return ToolResult(ok=True, data={"appliance_id": app["appliance_id"], "type": app["type"],
+                                     "visits": [{**v, "appliance_id": app["appliance_id"]} for v in visits]})
+
+
 # ====================================================================== propose tools (change nothing)
 def propose_booking(ctx: ToolContext, args: dict) -> ToolResult:
     app = ctx.repo.get_appliance(ctx.customer_id, args["appliance_id"])
@@ -166,7 +191,7 @@ def propose_booking(ctx: ToolContext, args: dict) -> ToolResult:
     if bad:
         return bad
     if app["type"].lower() not in (slot["skills"] or "").lower():
-        return _err("SLOT_NOT_SUITABLE", f"That technician does not service {app['type']} appliances.")
+        return _not_suitable(ctx, app["type"], slot)
     w = ctx.repo.get_warranty(app["appliance_id"])
     in_w = bool(w and w["start_date"] <= ctx.now.date().isoformat() <= w["end_date"])
     fee = "no charge (under warranty)" if in_w else f"a ${OUT_OF_WARRANTY_FEE} visit fee (out of warranty)"
@@ -213,7 +238,7 @@ def propose_reschedule(ctx: ToolContext, args: dict) -> ToolResult:
         return bad
     app = ctx.repo.get_appliance(ctx.customer_id, v["appliance_id"])
     if app and app["type"].lower() not in (slot["skills"] or "").lower():
-        return _err("SLOT_NOT_SUITABLE", f"That technician does not service {app['type']} appliances.")
+        return _not_suitable(ctx, app["type"], slot)
     hours = (_visit_dt(v["date"], v["time_window"]) - ctx.now).total_seconds() / 3600
     if hours < CANCEL_MIN_HOURS:
         return _err("RULE_CANCEL_24H", f"Visits cannot be changed less than {CANCEL_MIN_HOURS} hours before "
@@ -306,6 +331,9 @@ def build_tools() -> list[Tool]:
               "time_window": {"type": "str", "enum": WINDOWS, "description": "optional"},
               "appliance_type": {"type": "str", "description": "optional, e.g. washer"}}, check_availability),
         Tool("get_visit_status", "Get status of one visit.", dict(vid), get_visit_status),
+        Tool("get_visit_history", "List all visits of one appliance, past repairs included.",
+             {"appliance_id": {"type": "str", "required": True, "pattern": ID_PATTERN, "description": "e.g. A-1001"}},
+             get_visit_history),
         Tool("propose_booking", "Prepare a visit booking; asks the customer to confirm. Changes nothing yet.",
              {"appliance_id": {"type": "str", "required": True, "pattern": ID_PATTERN},
               "slot_id": {"type": "str", "required": True, "pattern": ID_PATTERN, "description": "from check_availability"},
@@ -328,8 +356,6 @@ INTENT_TOOLS = {
     "book_visit": ["get_customer_appliances", "check_warranty", "check_availability", "propose_booking"],
     "cancel_visit": ["get_customer_appliances", "get_visit_status", "propose_cancel"],
     "reschedule": ["get_visit_status", "check_availability", "propose_reschedule"],
-    "visit_status": ["get_customer_appliances", "get_visit_status"],
+    "visit_status": ["get_customer_appliances", "get_visit_status", "get_visit_history"],
 }
 DEFAULT_TOOLS = ["get_customer_appliances", "check_warranty", "get_visit_status"]
-
-# TODO[M4]: failure-injection hooks live in ToolRegistry.inject_failure(); add richer scenarios there.
