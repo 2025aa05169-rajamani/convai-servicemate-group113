@@ -46,7 +46,7 @@ SAFE_UNCHECKED = "I only share details I've checked in the system, so please ask
 _HISTORY_KINDS = ("repaired_before", "never_repaired")
 HISTORY_UNCHECKED = "I can't check this appliance's past repairs from here, so I won't guess whether it has had one."
 _SOMETHING_WRONG = "something went wrong on my side"
-_PLAIN_ERRORS = {"BAD_ARGS": _SOMETHING_WRONG, "UNKNOWN_TOOL": _SOMETHING_WRONG,
+_PLAIN_ERRORS = {"BAD_ARGS": _SOMETHING_WRONG, "UNKNOWN_TOOL": _SOMETHING_WRONG, "TOOL_NOT_AVAILABLE": _SOMETHING_WRONG,
                  "CONFIRMATION_REQUIRED": _SOMETHING_WRONG, "INVALID_TOKEN": _SOMETHING_WRONG,
                  "DB_ERROR": "the booking system is unavailable right now",
                  "TIMEOUT": "the booking system isn't responding right now"}
