@@ -23,12 +23,12 @@ from servicemate.contracts import ToolResult
 from servicemate.conversation.multi_ask import (CONDITIONAL_RE, READ_INTENTS, WRITE_INTENTS as CHANGE_INTENTS,
                                                 date_in, requests_in, window_in)
 from servicemate.conversation.recovery import RecoveryLadder, RecoveryOutcome
-from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS, TIME_WINDOWS, TurnParse
-from servicemate.conversation.validators import TurnValidator, error_code
+from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS, TIME_WINDOWS, MemoryCandidate, TurnParse
+from servicemate.conversation.validators import APPLIANCE_SYNONYMS, TurnValidator, error_code
 from servicemate.llm.gen_settings import gen_kwargs
 from servicemate.prompts import PARSE_PROMPTS, customer_context, parse_system_prompt, reply_system_prompt
 from servicemate.conversation.state import ConversationState, PendingAction, Stage
-from servicemate.memory.long_term import keys_in_text
+from servicemate.memory.long_term import keys_in_text, normalise, words
 from servicemate.memory.short_term import SlidingWindow
 from servicemate.tools.registry import TRANSIENT_CODES
 
@@ -82,6 +82,36 @@ _ONLY = " The message has more than one request; handle only {} now, the rest is
 _PENDING_INTENT = {"book_visit": "book_visit", "reschedule_visit": "reschedule"}
 # Proposal details kept with the pending action, so a restated request can be matched against it.
 _PROPOSAL_KEYS = ("appliance_id", "visit_id", "date", "time_window", "confirm_text")
+
+# A detail for the technician that the parse model left out (Colab RC-02: "my building's gate code is 4471").
+ACCESS_CODE_RE = re.compile(r"\b(gate|door|building|entry|entrance|access|lift|alarm)\s+(?:code|pin)\b"
+                            r"\D{0,20}?(\d{3,10})\b", re.I)
+# Words a customer uses for a contact channel ("text me" -> sms).
+_CHANNEL_WORDS = {"sms": {"sms", "text", "texts", "message", "messages"}, "phone": {"phone", "call", "ring"},
+                  "call": {"phone", "call", "ring"}, "email": {"email", "mail"}, "whatsapp": {"whatsapp"}}
+
+
+def said_memories(items, user_text: str) -> list:
+    """The details to save (or forget) that the customer's latest message states. The parse model copies
+    saved details into memory_candidates (Colab RC-02 offered to save sms and morning, already on file,
+    for a gate code), so each one must appear in the message; a gate or door code it missed is added."""
+    found, keep = words(user_text), []
+    for c in items:
+        key, value = normalise(c.key, c.value)
+        if key == "preferred_window":
+            ok = value in found or value + "s" in found
+        elif key == "contact_channel":
+            ok = bool(found & _CHANNEL_WORDS.get(value, {value}))
+        else:                                                       # free text: most of its words are in the message
+            content = {w for w in words(c.value) if len(w) >= 3 or w.isdigit()}
+            ok = bool(content) and 2 * len(content & found) >= len(content)
+        if ok:
+            keep.append(c)
+    m = ACCESS_CODE_RE.search(user_text)
+    if m and not any(m.group(2) in c.value for c in keep):
+        keep.append(MemoryCandidate(key="access_notes", value=f"{m.group(1).lower()} code {m.group(2)}",
+                                    category="profile"))
+    return keep
 
 
 def classify_confirmation(text: str) -> str:
@@ -312,15 +342,39 @@ class ConversationManager:
         time_window: kept only if the message names a window (or a usual time, which _usual_time resolves).
         visit_id: kept if the message names it; otherwise only the customer's single booked visit (for the
         appliance mentioned, when there is one) is used - "my washer visit" is clear, "my visit" with two
-        booked visits is not."""
+        booked visits is not.
+        appliance_id: kept if the message names it or its type, or the customer has one appliance (Colab MD-05:
+        "Is it still under warranty?" came back as the washer of a customer with a washer and a fridge).
+        A detail dropped here is not lost: one the customer gave earlier stays in the state."""
         slots = dict(slots)
         if slots.get("time_window") and not (WINDOW_SAID_RE.search(user_text) or USUAL_TIME_RE.search(user_text)):
             slots["time_window"] = None
+        if slots.get("appliance_id") and not self._appliance_said(state, str(slots["appliance_id"]), user_text):
+            slots["appliance_id"] = None
         vid = slots.get("visit_id")
         if vid and str(vid).upper() not in user_text.upper():
             slots["visit_id"] = self._only_booked_visit(state, slots.get("appliance_id")
                                                         or state.slots.get("appliance_id"))
         return slots
+
+    def _appliance_said(self, state, appliance_id: str, user_text: str) -> bool:
+        """The customer named this appliance: its ID, or a type word ("my washing machine") that fits only it,
+        or they own just one appliance. A value that is not one of their appliance IDs is left to the
+        validators and _resolve_appliance."""
+        if appliance_id.upper() in user_text.upper():
+            return True
+        try:
+            app = self.repo.get_appliance(state.customer_id, appliance_id)
+            owned = self.repo.list_appliances(state.customer_id)
+        except AttributeError:                                      # minimal repos in some unit tests
+            return True
+        if app is None or len(owned) == 1:
+            return True
+        kind = (app.get("type") or "").lower()
+        same_kind = [a for a in owned if (a.get("type") or "").lower() == kind]
+        text = user_text.lower()
+        return len(same_kind) == 1 and any(re.search(rf"\b{re.escape(w)}\b", text)
+                                           for w in APPLIANCE_SYNONYMS.get(kind, (kind,)))
 
     def _restates_pending(self, state, parsed, user_text: str) -> bool:
         """The customer answered a proposal by restating it ("Okay, the morning then" after "evening isn't
@@ -453,7 +507,8 @@ class ConversationManager:
                 note = _ONLY.format(_PART[change]) if reads and len(changes) == 1 else ""
                 replies.append(self._run_agent(state, SimpleNamespace(intent=change, secondary_intents=changes[1:]),
                                                user_text, memory, history, note=note))
-        if "memory_update" in asks and parsed.memory_candidates and state.pending_action is None:
+        if "memory_update" in asks and said_memories(parsed.memory_candidates, user_text) \
+                and state.pending_action is None:
             if not changes:
                 self._clear_slots(state)                            # the lookups are answered
             replies.append(self._memory_turn(state, parsed, now, "memory_update", user_text))
@@ -535,7 +590,7 @@ class ConversationManager:
         cid = state.customer_id
         if intent == "memory_query":
             return self.memory.describe(cid)                        # straight from the store, no LLM guess
-        items = parsed.memory_candidates
+        items = said_memories(parsed.memory_candidates, user_text)
         if intent == "forget":
             named = keys_in_text(user_text)                         # "how I like to be contacted" -> contact_channel
             targets = [(k, "") for k in named] or [(c.key, c.value) for c in items]
