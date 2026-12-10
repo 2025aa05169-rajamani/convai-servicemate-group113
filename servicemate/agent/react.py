@@ -40,6 +40,8 @@ _APPLIANCE_ID = re.compile(r"\bA-\d{3,}\b")
 _HISTORY_ASK = re.compile(r"\b(?:repair|servic|fix|work)\w*\b.{0,40}\b(?:before|previously|in the past|earlier)\b|"
                           r"\b(?:past|previous|earlier|prior)\s+(?:repairs?|visits?|services?|work)\b|"
                           r"\b(?:repair|service|visit)\s+history\b", re.I)
+# A failed proposal with one of these codes was the wrong slot, not a "no": the agent should still propose.
+_SLOT_CHOICE_ERRORS = {"SLOT_NOT_FOUND", "SLOT_NOT_SUITABLE", "SLOT_TAKEN", "SAME_SLOT", "BAD_ARGS", "REPEATED_CALL"}
 _PROPOSE_FOR = {"book_visit": ("propose_booking", "slot_id"), "reschedule": ("propose_reschedule", "new_slot_id")}
 HONEST_FAILURE = "I'm sorry - I couldn't complete that just now. Nothing was changed. Please try again shortly."
 
@@ -203,7 +205,11 @@ class ReActAgent:
         intents = ctx.intent.split("+")
         done = list(zip(ctx.tool_names, ctx.tool_results))
         for intent, (tool, slot_arg) in _PROPOSE_FOR.items():
-            if intent not in intents or any(n.startswith("propose_") for n, _ in done):
+            # A successful proposal ends the run, so any proposal seen here failed. Only a business rule or
+            # ownership error (say RULE_ACTIVE_VISIT_EXISTS) means the final answer should stand: MS-06 picked
+            # an unsuitable technician twice, then asked "please confirm" without proposing.
+            if intent not in intents or any(n.startswith("propose_") and r.get("error_code") not in _SLOT_CHOICE_ERRORS
+                                            for n, r in done):
                 continue
             if "propose" not in ctx.nudges and any(n == "check_availability" and r.get("ok")
                                                    and r.get("data", {}).get("slots") for n, r in done):

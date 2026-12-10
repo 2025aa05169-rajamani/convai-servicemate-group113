@@ -184,3 +184,20 @@ def test_history_is_not_asked_for_without_a_history_question(registry, log):
     r = ReActAgent(llm, registry, log).run(STATE, STATUS, None, user_text="when is my visit?",
                                           state_summary='{"visit_id": "V-5001", "appliance_id": "A-1002"}')
     assert r.status == "done" and r.steps == 2
+
+
+def test_a_failed_slot_choice_does_not_count_as_a_proposal(registry, log):
+    """Colab MS-06: two proposals failed on the technician, then the agent asked to 'confirm' without one."""
+    llm = FakeLLM([act("propose_booking", appliance_id="A-1001", slot_id="SL-006"), AVAIL, PICK_ONE, PROPOSE])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert [t.error_code for t in r.tool_results][:1] == ["SLOT_NOT_SUITABLE"]
+    assert r.status == "awaiting_confirmation" and ("early_final", "nudged") in steps(log)
+
+
+def test_a_business_rule_refusal_lets_the_final_answer_stand(registry, log, repo):
+    from tests.test_tools import book
+    book(registry, "C-1001", "A-1001", "SL-001")                        # A-1001 now has an active visit
+    llm = FakeLLM([AVAIL, act("propose_booking", appliance_id="A-1001", slot_id="SL-002"),
+                   json.dumps({"final": "Your washer already has a visit booked; I can reschedule it instead."})])
+    r = ReActAgent(llm, registry, log).run(STATE, PARSED, None, user_text="book")
+    assert r.status == "done" and ("early_final", "nudged") not in steps(log)
