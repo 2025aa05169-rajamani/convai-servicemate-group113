@@ -20,6 +20,8 @@ from types import SimpleNamespace
 from servicemate import config
 from servicemate.agent.common import simple_build
 from servicemate.contracts import ToolResult
+from servicemate.conversation.multi_ask import (CONDITIONAL_RE, READ_INTENTS, WRITE_INTENTS as CHANGE_INTENTS,
+                                                date_in, requests_in, window_in)
 from servicemate.conversation.recovery import RecoveryLadder, RecoveryOutcome
 from servicemate.conversation.schema import AGENT_INTENTS, REQUIRED_SLOTS, TIME_WINDOWS, TurnParse
 from servicemate.conversation.validators import TurnValidator, error_code
@@ -70,6 +72,12 @@ USUAL_TIME_RE = re.compile(r"\b(?:usual|normal|regular|preferred)\s+(?:time|wind
 # Validator codes (M2) -> the slot whose value was rejected: that value is not kept in the state.
 _VIOLATION_SLOT = {"DATE_PAST": "date", "DATE_TOO_FAR": "date", "APPLIANCE_NOT_FOUND": "appliance_id",
                    "VISIT_NOT_FOUND": "visit_id", "CANCEL_TOO_LATE": "visit_id", "VISIT_NOT_ACTIVE": "visit_id"}
+# Intents a multi-ask message is never split from (a refusal, a memory question, a forget request).
+_NOT_MULTI = {"out_of_scope", "memory_query", "forget", "confirm_yes", "confirm_no"}
+# What each part of a multi-ask message is, for the agent's note ("handle only the warranty question now").
+_PART = {"check_warranty": "the warranty question", "visit_status": "the visit status question",
+         "book_visit": "the booking", "reschedule": "moving the visit", "cancel_visit": "the cancellation"}
+_ONLY = " The message has more than one request; handle only {} now, the rest is handled separately."
 # The pending tool -> the parse intent that restates it ("Okay, the morning then" after a booking proposal).
 _PENDING_INTENT = {"book_visit": "book_visit", "reschedule_visit": "reschedule"}
 # Proposal details kept with the pending action, so a restated request can be matched against it.
@@ -208,6 +216,9 @@ class ConversationManager:
                 state.slots.pop(k, None)
             state.move_to(Stage.COLLECTING)
             return prefix + (outcome.message or ""), "clarify"
+        asks = [] if parsed.intent in _NOT_MULTI or FORGET_RE.search(user_text) else requests_in(user_text)
+        if asks:
+            return prefix + self._multi_ask(state, parsed, asks, user_text, memory, history, now), "multi_ask"
         intent = parsed.intent
         if intent == "memory_update" and FORGET_RE.search(user_text):
             intent = "forget"                                       # model misread a forget request as a save
@@ -399,6 +410,60 @@ class ConversationManager:
         if result.status == "step_limit":
             return "I wasn't able to finish that - nothing was changed. Could you give me a bit more detail?"
         return result.final_text or "I'm sorry - I couldn't complete that. Nothing was changed."
+
+    def _multi_ask(self, state, parsed, asks: list[str], user_text: str, memory, history, now) -> str:
+        """Several requests in one message (multi_ask.requests_in), each run on its own with its own tools:
+        lookups first, then at most one change proposal, then a preference to save with consent. The parse
+        reported only one request in Colab MA-01..MA-04, so the agent did only that one."""
+        if not state.slots.get("date") and (d := date_in(user_text, now.date())):
+            state.slots["date"] = d                                 # "10 December", which the parse dropped
+        if not state.slots.get("time_window") and (w := window_in(user_text)):
+            state.slots["time_window"] = w
+        self._resolve_appliance(state)
+        if "reschedule" in asks and state.slots.get("visit_id") and not state.slots.get("appliance_id"):
+            v = self.repo.get_visit(state.customer_id, state.slots["visit_id"])
+            if v:                                                   # its type picks the technicians
+                state.slots["appliance_id"] = v["appliance_id"]
+        reads = [i for i in asks if i in READ_INTENTS]
+        changes = [i for i in asks if i in CHANGE_INTENTS]
+        later = bool(changes) or "memory_update" in asks
+        base, replies = dict(state.slots), []
+        for i in reads:
+            state.slots, state.intent = dict(base), i
+            missing = [s for s in REQUIRED_SLOTS[i] if not state.slots.get(s)]
+            if missing:
+                state.move_to(Stage.COLLECTING)
+                replies.append(self._ask_for(state, i, missing))
+                continue
+            replies.append(self._run_agent(state, SimpleNamespace(intent=i, secondary_intents=[]), user_text,
+                                           memory, history, note=_ONLY.format(_PART[i])))
+        if later:
+            state.slots = dict(base)
+        if changes:
+            change, state.intent = changes[0], changes[0]
+            missing = [s for s in REQUIRED_SLOTS[change] if not state.slots.get(s)]
+            if CONDITIONAL_RE.search(user_text) and self._out_of_warranty(state):
+                state.move_to(Stage.COLLECTING)                     # "if it is (under warranty), book ..."
+                replies.append("Since it isn't under warranty, I haven't proposed a visit (an out-of-warranty "
+                               "visit has a fee). Would you still like me to book it?")
+            elif missing:
+                state.move_to(Stage.COLLECTING)
+                replies.append(self._ask_for(state, change, missing))
+            else:
+                note = _ONLY.format(_PART[change]) if reads and len(changes) == 1 else ""
+                replies.append(self._run_agent(state, SimpleNamespace(intent=change, secondary_intents=changes[1:]),
+                                               user_text, memory, history, note=note))
+        if "memory_update" in asks and parsed.memory_candidates and state.pending_action is None:
+            if not changes:
+                self._clear_slots(state)                            # the lookups are answered
+            replies.append(self._memory_turn(state, parsed, now, "memory_update", user_text))
+        return " ".join(r for r in replies if r)
+
+    def _out_of_warranty(self, state) -> bool:
+        """This turn's warranty lookup for the appliance said it is not covered."""
+        app = state.slots.get("appliance_id")
+        return any(r.ok and "free_repair_eligible" in r.data and r.data.get("appliance_id") == app   # check_warranty
+                   and r.data.get("in_warranty") is False for r in self._turn_results)
 
     @staticmethod
     def _not_as_asked(state, proposal: dict) -> str:
