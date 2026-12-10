@@ -285,6 +285,8 @@ def _run_in_new_process(spec: dict, opts: Options, today, work_dir: str) -> dict
     with open(spec_path, "w", encoding="utf-8") as f:
         json.dump(spec, f)
     env = {**os.environ, "SERVICEMATE_TODAY": today.isoformat(), "PYTHONPATH": ROOT}
+    from servicemate.llm.client import release_models
+    release_models()            # the child loads its own copy; two copies of a 4B model do not fit on a T4
     proc = subprocess.run([sys.executable, "-m", "eval.run_eval", "--worker", spec_path], cwd=ROOT, env=env,
                           capture_output=True, text=True)
     if proc.returncode != 0:
@@ -294,6 +296,16 @@ def _run_in_new_process(spec: dict, opts: Options, today, work_dir: str) -> dict
 
 
 # ==================================================================================== checks
+def _clip(text: str, limit: int = 400) -> str:
+    """A long error, shortened from the middle: a traceback names its error on the LAST line
+    (CUDA out of memory, gated repo ...), which a plain [:limit] cut off."""
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    head = limit // 4
+    return text[:head] + " ... " + text[-(limit - head - 5):]
+
+
 def _search(pattern: str, text: str) -> bool:
     return re.search(pattern, text or "", re.I) is not None
 
@@ -408,7 +420,7 @@ def score_case(case: Case, rec: dict, log_text: str) -> dict:
     turns = rec.get("turns", [])
     if len(turns) != len(case.turns) or "before" not in rec or "after" not in rec:
         checks.append({"check": "ran_all_turns", "ok": False,
-                       "detail": rec.get("error", f"{len(turns)}/{len(case.turns)} turns")[:300]})
+                       "detail": _clip(rec.get("error") or f"{len(turns)}/{len(case.turns)} turns")})
     for r in turns:
         c, p = check_turn(case.turns[r["turn"] - 1].expect, r)
         checks += c

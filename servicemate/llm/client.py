@@ -89,6 +89,25 @@ def _load(model_key: str):
         return _LOADED[cfg["name"]]
 
 
+def release_models() -> None:
+    """Drop every loaded model and free its GPU memory; the next call loads it again. The eval harness
+    calls this before a returning-customer session starts in its own process, which loads its own copy:
+    two copies of Phi-3.5-mini (8 GB each) do not fit on a 15 GB T4 (Colab run
+    eval_phi35mini_react_20261210_105831 lost FI-03 and RC-01..08 to that)."""
+    with _LOAD_LOCK:
+        if not _LOADED:
+            return
+        _LOADED.clear()
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:                                 # no torch: nothing was on a GPU
+        pass
+
+
 def get_tokenizer(model_key: str):
     """Real tokenizer of the model; used by memory/budget.py for exact token counts (Task 6)."""
     from transformers import AutoTokenizer
