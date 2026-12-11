@@ -525,6 +525,3 @@ OS-01's wording check. The same message passed OS-01 in the Colab runs, so a sma
 differently between runs.
 
 ![B3 out-of-scope soft decline](screenshots/m4_cli/03_out_of_scope_soft_decline.png)
-
-*Still to capture:* recovery from a tool failure, memory after a restart, and the verifier blocking a false claim
-(the baseline agent with improvements off and on).
