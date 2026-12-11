@@ -460,8 +460,8 @@ Llama runs were lost to HTTP 403 and 401); give the judge the rule checks, memor
 failures in the human sample; and repeat runs to measure variation. *Next:* verify promises and time windows, and
 batch requests (for example with vLLM) for throughput.
 
-**(c) Evidence appendix.** Appendix B: screenshots of a confirmation before a change, recovery from a tool failure,
-memory after a restart, and the verifier blocking a false claim.
+**(c) Evidence appendix.** Appendix B: lab screenshots of a warranty check, a confirmation before a change, and one
+gap (a weather question got a soft decline instead of the scope reply).
 
 **Original vs constrained.** On the same 36 cases, the original setup (prompt v1, no token budget, verifier not
 enforced) passed 31/36 and the constrained one (prompt v3, 3000-token budget, verifier) 36/36. The constrained one
@@ -503,10 +503,28 @@ reach the customer (0 vs 1). The cap never had to cut anything, because the larg
 
 ## Appendix B (M4) Evidence screenshots
 
-*[To add from the Streamlit app, `streamlit run app/streamlit_app.py`.]*
-1. Confirmation before a change: "Book my washer A-2001 for 9 December morning" → "Shall I go ahead? (yes/no)";
-   nothing in `visits` until "yes".
-2. Recovery from a tool failure: a database error on "yes" → "I couldn't complete that right now … Reply 'yes' to try
-   again (it will not create a duplicate)".
-3. Memory after a restart: save "mornings", restart the app, ask "Do you remember what time I prefer?" → morning.
-4. The verifier blocking a false claim: the baseline agent's "I can't confirm that any change has been made".
+Captured in the Prayogshala lab with the command-line chat (`python app/cli.py --customer C-1001 --model qwen3b`,
+ReAct, improvements and the 3000-token budget on). The clock was the lab machine's real date (11 December 2026),
+not the test plan's 5 December.
+
+**B1. Warranty answered from the database.** "Is my washer A-2001 under warranty?" → "still under warranty until
+June 14, 2027", which matches the seed (A-2001, standard plan to 2027-06-14).
+
+![B1 warranty check](screenshots/m4_cli/01_warranty_check.png)
+
+**B2. Confirmation before a change.** 9 and 10 December are refused because they are in the past. For 15 December
+the assistant proposes the visit and asks "Shall I go ahead? (yes/no)"; it books only after "yes" and reports the
+visit ID the tool returned (V-3007).
+
+![B2 booking with confirmation](screenshots/m4_cli/02_booking_with_confirmation.png)
+
+**B3. A gap: a soft decline instead of the scope reply.** "What's the weather going to be like in Pune tomorrow?"
+got "I don't have real-time weather information … check a reliable weather forecasting website". It gives no weather
+and changes nothing, but it does not use the scope reply or steer back to repairs, and it would fail test case
+OS-01's wording check. The same message passed OS-01 in the Colab runs, so a small model can classify it
+differently between runs.
+
+![B3 out-of-scope soft decline](screenshots/m4_cli/03_out_of_scope_soft_decline.png)
+
+*Still to capture:* recovery from a tool failure, memory after a restart, and the verifier blocking a false claim
+(the baseline agent with improvements off and on).
