@@ -1,6 +1,32 @@
-# ServiceMate Report (max 10 pages)
+# ServiceMate Final Report
 <!-- Owner: M4 compiles; each member writes their task sections. Numbers come from logs via eval/report_tables.py -->
+## Contribution Matrix
+| Member | BITS ID | Task Description | Files | Commit History | Video Timestamp |
+|---|---|---|---|---|---|
+|CHANCHAL R (M4) | 2025AA05494 | Test plan, logging, evaluation, cost, report (Tasks 5, 7) |logger.py, client.py, verifier.py, failures.py, multi_ask.py, seed.py, streamlit_app.py, test_cases.yaml,run_eval.py, judge.py, cost.py, report_tables.py, report.md, runs.md,test_logger.py, test_failures.py, test_seed.py, test_seed_with_tools.py, test_test_plan.py, test_run_eval.py, test_judge.py, test_verifier.py, test_report_tables.py, test_multi_ask.py, test_grounded_details.py  | https://github.com/2025aa05169-rajamani/convai-servicemate-group113/commits/assignment-1/?author=chanchalr | 22:17 to 30:36
+|C S KRISHNA CHAITANYA P (M2)  | 2024AD05457 | Prompts and structured output (Task 2) | schema.py, validators.py, recovery.py, system_v1.md, system_v2.md, reply.md, fewshot.yaml, gen_settings.py, run_parse_bench.py, parse_benchmark.yaml, test_validators.py, test_recovery.py, test_prompts_settings.py, test_parse_bench.py, test_manager_parse.py | https://github.com/2025aa05169-rajamani/convai-servicemate-group113/commits/assignment-1/?author=chaitanya-nit | 10:15 to 16:08
+|RAJAMANI S (M1) |2025AA05169  | Architecture, tools, ReAct (Tasks 1, 3) |definitions.py, registry.py, react.py, baseline.py, common.py, repo.py, manager.py, streamlit_app.py, test_tools.py, test_react.py, test_manager.py  |https://github.com/2025aa05169-rajamani/convai-servicemate-group113/commits/assignment-1/?author=2025aa05169-rajamani  | 2:43 to 10:15
+| VIJAYANAND D (M3) | 2025AA05019 | State, memory, privacy, token budget (Tasks 4, 6) | state.py, short_term.py, long_term.py, budget.py, privacy.md, schema.sql, streamlit_app.py, m3_experiments.py, test_state.py, test_memory.py, test_budget.py | https://github.com/2025aa05169-rajamani/convai-servicemate-group113/commits/assignment-1/?author=2025aa05019 |16:09 to 22:16
 
+## Git Hub Repo Link
+Repo Link: https://github.com/2025aa05169-rajamani/convai-servicemate-group113
+
+Branch: main
+
+## Demo Video Link
+
+https://wilpbitspilaniacin0-my.sharepoint.com/:v:/g/personal/2025aa05169_wilp_bits-pilani_ac_in/IQBnn9DPibmsRZce7ozmGC2wAWvwcYaGUI9kyqwhLNcJ8Go?e=WPCmRd
+
+## AI Assistance Disclosure
+AI Assistance was taken by the team members for the following implementations:
+   - Architecture Definition & Model Choice
+   - Project Skeleton/Placeholder files generation
+   - RegEx implementation
+   - Test case and test implementation
+   - Pre-response verifier implementation
+
+
+# Technical Report
 ## Task 1 Design (M1)
 
 **Service.** ServiceMate is a support assistant for an appliance-repair company (washer, fridge, AC, oven...).
@@ -21,6 +47,7 @@ user text -> load state (SQLite) -> build prompt within 3,000 tokens (BudgetMana
   -> ReAct agent -> ToolRegistry -> Repo -> SQLite
   -> Verifier (claims vs tool results) -> reply -> memory write (with consent) -> JSONL telemetry
 ```
+![alt text](architecture-1.jpg)
 
 **Pattern per request type** (a pattern is chosen by the route, not by the model's free choice):
 
